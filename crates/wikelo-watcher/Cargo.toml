@@ -36,7 +36,7 @@ tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 time = { workspace = true, features = ["local-offset"] }
 anyhow = { workspace = true }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 sha2 = "0.10"
