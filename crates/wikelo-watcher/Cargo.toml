@@ -26,7 +26,6 @@ starbreaker-p4k = { workspace = true }
 starbreaker-datacore = { workspace = true }
 starbreaker-common = { workspace = true }
 starbreaker-dds = { workspace = true }
-starbreaker-3d = { workspace = true }
 starbreaker-cryxml = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }

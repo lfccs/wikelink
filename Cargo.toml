@@ -7,7 +7,7 @@ members = ["crates/*"]
 # parser (`wikelo-log`).
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -30,7 +30,6 @@ starbreaker-p4k = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba
 starbreaker-datacore = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba5e3ea07f2f2a656c67b1d9f06cc8a89a42a6" }
 starbreaker-common = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba5e3ea07f2f2a656c67b1d9f06cc8a89a42a6" }
 starbreaker-dds = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba5e3ea07f2f2a656c67b1d9f06cc8a89a42a6" }
-starbreaker-3d = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba5e3ea07f2f2a656c67b1d9f06cc8a89a42a6" }
 starbreaker-cryxml = { git = "https://github.com/diogotr7/StarBreaker", rev = "4aba5e3ea07f2f2a656c67b1d9f06cc8a89a42a6" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 

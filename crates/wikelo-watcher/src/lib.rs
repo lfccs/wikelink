@@ -1,7 +1,6 @@
 //! Data.p4k -> Game2.dcb -> `ContractGenerator.TheCollector` -> normalized dataset.
 
 pub mod drops;
-pub mod glb;
 pub mod missions;
 pub mod bundle;
 pub mod images;

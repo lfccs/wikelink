@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2
+
+- **More filters on the Blueprints card.** Under **All**, **Acquired**, **Not acquired**, a drop-down keeps one type of blueprint (**All types**, or one of the kinds the rows show: `Weapon`, `Armour`…), and **Obtainable only** hides the blueprints nothing in the game gives (the "not available" ones; a default one counts as obtainable). They combine with each other, with the search and with **Acquired** / **Not acquired**, last for the session like the rest of the card's filter, and a type no longer in the list falls back to **All types**. When they leave nothing, the card says "No blueprint matches these filters."
+- **One line for the quality effects the game leaves empty.** An extraction used to report them twice, as "empty" and as "skipped"; it now says once how many quality effects the game data leaves without a range. The data sent is the same.
+
 ## 0.2.1
 
 - **Old logs of every LIVE installation, and all of them in one go.** The blueprints you already received are now read from the `logbackups` folder of every LIVE installation of Star Citizen found on this PC (LIVE on another drive, for instance), not only the followed one's. The test channels (PTU and the others) are separate environments, so their old logs are not read, and no old log is read while the followed channel is not LIVE. A first run with many old logs no longer takes hours: Wikelink still reads 200 files per folder at a time, the newest first, but goes on 5 seconds later instead of an hour later, until none is left.

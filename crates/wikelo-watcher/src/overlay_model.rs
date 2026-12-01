@@ -1721,6 +1721,30 @@ impl BpFilter {
     }
 }
 
+/// The card's other filters: one kind (`None`: every kind) and only the blueprints something
+/// in the game gives (`obtainable_only`: the rows without "não disponível"; a default one
+/// counts as obtainable, and so does one the index says nothing of, as its row offers
+/// "Onde conseguir").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BpNarrow {
+    pub kind: Option<String>,
+    pub obtainable_only: bool,
+}
+
+/// The choices of the card's kind filter: every kind of `list` (none empty) once, sorted by
+/// label ignoring case.
+pub fn blueprint_kinds(list: &[IndexBlueprint]) -> Vec<String> {
+    let mut kinds: Vec<&str> = list.iter().map(|b| b.kind.as_str()).filter(|k| !k.is_empty()).collect::<HashSet<&str>>().into_iter().collect();
+    kinds.sort_by_key(|k| (k.to_lowercase(), *k));
+    kinds.into_iter().map(str::to_string).collect()
+}
+
+/// The kind kept after the list changed: `kind` when it is still one of `kinds`, else none
+/// (every kind).
+pub fn kept_kind(kind: Option<String>, kinds: &[String]) -> Option<String> {
+    kind.filter(|k| kinds.contains(k))
+}
+
 /// Whether the account has `b`: a default one always; else per `acquired` (the keys of the
 /// overlay's `acquired_blueprints`, `None` from an older server).
 pub fn blueprint_have(b: &IndexBlueprint, acquired: Option<&HashSet<&str>>) -> BpHave {
@@ -1736,14 +1760,18 @@ pub fn blueprint_have(b: &IndexBlueprint, acquired: Option<&HashSet<&str>>) -> B
 
 /// The card's list: every blueprint of the index whose name has every word of `query`
 /// (ignoring case and accents, like the overlay's search; no word: all of them) and that
-/// passes `filter`, sorted by name (then by key), each with whether the account has it.
+/// passes `filter` and `narrow` (a kind no blueprint of `list` has: every kind), sorted by
+/// name (then by key), each with whether the account has it.
 /// Positions in `list`, so the rows are drawn from the index itself.
-pub fn blueprint_list(list: &[IndexBlueprint], query: &str, filter: BpFilter, acquired: Option<&[String]>) -> Vec<(usize, BpHave)> {
+pub fn blueprint_list(list: &[IndexBlueprint], query: &str, filter: BpFilter, narrow: &BpNarrow, acquired: Option<&[String]>) -> Vec<(usize, BpHave)> {
     let keys: Option<HashSet<&str>> = acquired.map(|l| l.iter().map(String::as_str).collect());
     let words = query_words(query);
+    let kind = narrow.kind.as_deref().filter(|k| !k.is_empty() && list.iter().any(|b| b.kind == *k));
     let mut out: Vec<(usize, BpHave)> = list
         .iter()
         .enumerate()
+        .filter(|(_, b)| kind.is_none_or(|k| b.kind == k))
+        .filter(|(_, b)| !narrow.obtainable_only || where_cell(b) != WhereCell::NotAvailable)
         .filter(|(_, b)| words.iter().all(|w| b.folded.contains(w.as_str())))
         .map(|(i, b)| (i, blueprint_have(b, keys.as_ref())))
         .filter(|(_, have)| filter.passes(*have))
@@ -3148,7 +3176,7 @@ mod tests {
     fn the_card_lists_every_blueprint_by_name_and_finds_them_by_folded_words() {
         let index = blueprint_index();
         let had = vec!["BP_rifle".to_string(), "BP_gone".to_string()];
-        let list = |q: &str, f: BpFilter| blueprint_list(&index.blueprints, q, f, Some(had.as_slice()));
+        let list = |q: &str, f: BpFilter| blueprint_list(&index.blueprints, q, f, &BpNarrow::default(), Some(had.as_slice()));
         assert_eq!(keys(&index, &list("", BpFilter::All)), vec!["BP_armor", "BP_noname", "BP_def", "BP_rifle", "BP_none"], "no word: every one, by name ignoring case");
         assert_eq!(keys(&index, &list("RIFLE", BpFilter::All)), vec!["BP_rifle", "BP_none"]);
         assert_eq!(keys(&index, &list("agua rifle", BpFilter::All)), vec!["BP_rifle"], "accents ignored, every word in any order");
@@ -3162,16 +3190,50 @@ mod tests {
         let states: Vec<BpHave> = list("", BpFilter::All).into_iter().map(|(_, h)| h).collect();
         assert_eq!(states, vec![BpHave::NotHave, BpHave::NotHave, BpHave::Default, BpHave::Have, BpHave::NotHave]);
         // Without the server's list: nothing known but the default ones.
-        let unknown = blueprint_list(&index.blueprints, "", BpFilter::All, None);
+        let unknown = blueprint_list(&index.blueprints, "", BpFilter::All, &BpNarrow::default(), None);
         assert_eq!(unknown.iter().map(|(_, h)| *h).collect::<Vec<_>>(), vec![BpHave::Unknown, BpHave::Unknown, BpHave::Default, BpHave::Unknown, BpHave::Unknown]);
-        assert_eq!(keys(&index, &blueprint_list(&index.blueprints, "", BpFilter::Have, None)), vec!["BP_def"]);
-        assert!(blueprint_list(&index.blueprints, "", BpFilter::NotHave, None).is_empty(), "nothing is known not to be had");
+        assert_eq!(keys(&index, &blueprint_list(&index.blueprints, "", BpFilter::Have, &BpNarrow::default(), None)), vec!["BP_def"]);
+        assert!(blueprint_list(&index.blueprints, "", BpFilter::NotHave, &BpNarrow::default(), None).is_empty(), "nothing is known not to be had");
         // Thousands of them: every one listed (the card draws only the rows in view).
         let many: Vec<serde_json::Value> = (0..3000).rev().map(|n| serde_json::json!({ "blueprint": format!("BP_{n:04}"), "name": format!("Scrap {n:04}") })).collect();
         let big = parse_index(serde_json::json!({ "blueprints": many }).to_string().as_bytes()).unwrap();
-        let rows = blueprint_list(&big.blueprints, "scrap", BpFilter::All, Some(&[]));
+        let rows = blueprint_list(&big.blueprints, "scrap", BpFilter::All, &BpNarrow::default(), Some(&[]));
         assert_eq!(rows.len(), 3000);
         assert_eq!((big.blueprints[rows[0].0].name.as_str(), big.blueprints[rows[2999].0].name.as_str()), ("Scrap 0000", "Scrap 2999"));
+    }
+
+    #[test]
+    fn the_card_filters_blueprints_by_kind_and_by_what_can_be_obtained() {
+        let index = blueprint_index();
+        let had = vec!["BP_rifle".to_string()];
+        let narrow = |kind: Option<&str>, obtainable_only: bool| BpNarrow { kind: kind.map(str::to_string), obtainable_only };
+        let list = |q: &str, f: BpFilter, n: BpNarrow| keys(&index, &blueprint_list(&index.blueprints, q, f, &n, Some(had.as_slice())));
+        // The choices: every kind once, by label, none empty.
+        let kinds = blueprint_kinds(&index.blueprints);
+        assert_eq!(kinds, vec!["Armour", "Ship weapon with a very ", "Weapon"]);
+        // Kind only.
+        assert_eq!(list("", BpFilter::All, narrow(Some("Weapon"), false)), vec!["BP_def", "BP_rifle"]);
+        assert_eq!(list("", BpFilter::All, narrow(Some("Armour"), false)), vec!["BP_armor"]);
+        // Obtainable only: the one nothing gives goes; a default one and one the index says nothing of stay.
+        assert_eq!(list("", BpFilter::All, narrow(None, true)), vec!["BP_armor", "BP_noname", "BP_def", "BP_rifle"]);
+        // Both, with a search word.
+        assert_eq!(list("rifle", BpFilter::All, narrow(None, false)), vec!["BP_rifle", "BP_none"]);
+        assert_eq!(list("rifle", BpFilter::All, narrow(None, true)), vec!["BP_rifle"]);
+        assert_eq!(list("rifle", BpFilter::All, narrow(Some("Weapon"), true)), vec!["BP_rifle"]);
+        assert!(list("knife", BpFilter::All, narrow(Some("Armour"), true)).is_empty(), "every condition must hold");
+        // With Adquiridas / Não adquiridas.
+        assert_eq!(list("", BpFilter::Have, narrow(Some("Weapon"), true)), vec!["BP_def", "BP_rifle"]);
+        assert!(list("", BpFilter::NotHave, narrow(Some("Weapon"), false)).is_empty());
+        assert_eq!(list("", BpFilter::NotHave, narrow(None, true)), vec!["BP_armor", "BP_noname"]);
+        assert_eq!(list("", BpFilter::Have, narrow(Some("Weapon"), false)), list("", BpFilter::Have, narrow(None, false)), "both had ones are weapons");
+        // A kind no blueprint has (the list changed): every kind.
+        assert_eq!(list("", BpFilter::All, narrow(Some("Vehicle"), false)), list("", BpFilter::All, narrow(None, false)));
+        assert_eq!(list("", BpFilter::All, narrow(Some(""), false)).len(), 5, "an empty kind is no kind");
+        assert_eq!(kept_kind(Some("Vehicle".into()), &kinds), None, "the drop-down falls back to every kind");
+        assert_eq!(kept_kind(Some("Weapon".into()), &kinds), Some("Weapon".to_string()));
+        assert_eq!(kept_kind(None, &kinds), None);
+        assert_eq!(kept_kind(Some("Weapon".into()), &[]), None, "no kinds at all: every kind");
+        assert_eq!(BpNarrow::default(), narrow(None, false));
     }
 
     #[test]

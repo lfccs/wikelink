@@ -1682,6 +1682,9 @@ struct BlueprintNotes {
     skipped_ranges: usize,
     /// Quality effects without a usable property key or without a usable range.
     skipped_effects: usize,
+    /// Quality effects whose ranges are all empty entries in the game data: placeholders, with
+    /// nothing to read (most often the same property has its real range in another slot).
+    empty_effects: usize,
     /// Quantity multipliers that are not finite or outside 0..=`MAX_BLUEPRINT_VALUE`.
     skipped_multipliers: usize,
     /// Results whose chance was outside 0..=1, clamped.
@@ -1724,6 +1727,7 @@ impl BlueprintNotes {
             (self.nested_groups, "groups of slots inside groups; their count is not kept"),
             (self.skipped_ranges, "quality ranges of an unknown type or with unusable values, skipped"),
             (self.skipped_effects, "quality effects without a property key or a usable range, skipped"),
+            (self.empty_effects, "quality effects the game data leaves empty (no range), left out"),
             (self.skipped_multipliers, "quantity multipliers with unusable values, skipped"),
             (self.clamped_chances, "blueprint reward chances outside 0..1, clamped"),
             (self.unresolved_pools, "blueprint reward results whose pool did not resolve"),
@@ -2075,14 +2079,27 @@ fn quality_effects(cost: &Value, reader: &mut dyn BlueprintReader, notes: &mut B
             continue;
         };
         let mut ranges = Vec::new();
+        // An entry the game left empty (a null in the list) is a placeholder, not a range this
+        // reader failed on: it is not counted as skipped, and an effect holding nothing else is
+        // counted once, as empty.
+        let (mut empty, mut bad) = (0, 0);
         for r in arr(m, "valueRanges") {
+            if r.is_null() {
+                empty += 1;
+                continue;
+            }
             match quality_range(r) {
                 Some(range) => ranges.push(range),
-                None => notes.skipped_ranges += 1,
+                None => bad += 1,
             }
         }
+        notes.skipped_ranges += bad;
         if ranges.is_empty() {
-            notes.skipped_effects += 1;
+            if empty > 0 && bad == 0 {
+                notes.empty_effects += 1;
+            } else {
+                notes.skipped_effects += 1;
+            }
             continue;
         }
         let name = property.and_then(|p| reader.property_name(p)).map(fit);
@@ -2716,6 +2733,25 @@ mod blueprint_tests {
             }]
         );
         assert_eq!(notes, BlueprintNotes { skipped_ranges: 1, ..Default::default() }, "the unknown range type is counted, not guessed");
+    }
+
+    #[test]
+    fn an_effect_the_game_left_empty_is_counted_once_and_not_as_skipped() {
+        let property = |k: &str| reference(&format!("CraftingGameplayPropertyRecord.{k}"), k);
+        let unknown = json!({ "_Type_": "CraftingGameplayPropertyModifierValueRange_Curve", "startQuality": 0, "endQuality": 1000 });
+        let cost = slot(
+            "A",
+            vec![modifiers(vec![
+                (property("gpp_empty"), vec![Value::Null]),
+                (property("gpp_real"), vec![Value::Null, linear(0, 1000, 0.9, 1.1)]),
+                (property("gpp_bad"), vec![Value::Null, unknown]),
+            ])],
+            vec![],
+        );
+        let mut notes = BlueprintNotes::default();
+        let effects = quality_effects(&cost, &mut TableReader, &mut notes);
+        assert_eq!(effects.iter().map(|e| (e.key.as_str(), e.ranges.len())).collect::<Vec<_>>(), [("gpp_real", 1)], "an empty entry beside a real range changes nothing");
+        assert_eq!(notes, BlueprintNotes { empty_effects: 1, skipped_ranges: 1, skipped_effects: 1, ..Default::default() }, "empty: once; an unreadable range is still a skipped one");
     }
 
     #[test]

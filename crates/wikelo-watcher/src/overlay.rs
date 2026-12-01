@@ -173,6 +173,8 @@ fn no_blueprint_list() -> &'static str {
 }
 /// Width of a blueprint row's first cell (acquired or not), before the text size.
 const BP_STATE_WIDTH: f32 = 112.0;
+/// Width of the blueprints card's kind drop-down, before the text size.
+const BP_KIND_WIDTH: f32 = 150.0;
 /// Width of the move picker, before the text size.
 const MOVER_WIDTH: f32 = 300.0;
 /// Hover text of "Hide": what it does and how the overlay comes back.
@@ -878,10 +880,10 @@ enum Results {
     Ready(Rc<model::Found>),
 }
 
-/// The blueprints card's list as last built: the search text, the filter and the revision it
+/// The blueprints card's list as last built: the search text, the filters and the revision it
 /// was built for (see `Overlay::bp_rows`), and the rows (positions in the index, with whether
 /// the account has each).
-type BpListCache = (String, model::BpFilter, u64, Rc<Vec<(usize, model::BpHave)>>);
+type BpListCache = (String, model::BpFilter, model::BpNarrow, u64, Rc<Vec<(usize, model::BpHave)>>);
 
 /// What the layout was last clamped for: the screen size, each card's size and the size of
 /// the search strip's row (logical px).
@@ -1000,13 +1002,16 @@ struct Overlay {
     /// Index requests in a row that failed (for the back-off).
     index_failures: u32,
     index_error: Option<String>,
-    /// The blueprints card: its search text and filter (never saved), the screens opened over
+    /// The blueprints card: its search text and filters (never saved; `bp_kinds`, the kinds of
+    /// the index, are the kind filter's choices), the screens opened over
     /// the list (the one on top is shown; "Voltar" goes back one), the details and the
     /// missions' blueprints read, the choices of the open blueprint's craft (its key and the
-    /// choices), and the list for the text, the filter and `bp_rev` (which changes with the
+    /// choices), and the list for the text, the filters and `bp_rev` (which changes with the
     /// index and with the data), so it is built once per change, not per frame.
     bp_query: String,
     bp_filter: model::BpFilter,
+    bp_narrow: model::BpNarrow,
+    bp_kinds: Vec<String>,
     bp_stack: ScreenStack,
     details: DetailFetch,
     missions: MissionFetch,
@@ -1078,9 +1083,12 @@ enum Action {
     MoverQty(i64),
     MoverFilter(String),
     CloseMover,
-    /// The blueprints card's search text and filter.
+    /// The blueprints card's search text and filters (a kind, `None`: every kind; only the
+    /// obtainable ones).
     BpQuery(String),
     BpFilter(model::BpFilter),
+    BpKind(Option<String>),
+    BpObtainable(bool),
     /// A click on a blueprint's name (its craft), on its "Onde conseguir" or on a mission of
     /// it: that screen opens over the one shown in the blueprints card.
     BpGo(BpScreen),
@@ -1252,6 +1260,8 @@ impl Overlay {
             index_error: None,
             bp_query: String::new(),
             bp_filter: model::BpFilter::All,
+            bp_narrow: model::BpNarrow::default(),
+            bp_kinds: Vec::new(),
             bp_stack: ScreenStack::new(),
             details: DetailFetch::default(),
             missions: MissionFetch::default(),
@@ -1585,8 +1595,12 @@ impl Overlay {
     }
 
     /// Hold `index` (and its ETag); the cached results and the blueprints card's list go with
-    /// the old one.
+    /// the old one, and its kind filter falls back to every kind when the new one lacks it.
     fn set_index(&mut self, index: Option<OverlayIndex>, etag: Option<String>) {
+        self.bp_kinds = index.as_ref().map(|i| model::blueprint_kinds(&i.blueprints)).unwrap_or_default();
+        if index.is_some() {
+            self.bp_narrow.kind = model::kept_kind(self.bp_narrow.kind.take(), &self.bp_kinds);
+        }
         self.index_etag = if index.is_some() { etag } else { None };
         self.index = index;
         *self.found.borrow_mut() = None;
@@ -2109,9 +2123,11 @@ impl Overlay {
                     }
                 }
                 Action::CloseMover => self.mover = None,
-                // Neither the card's text nor its filter is ever saved.
+                // Neither the card's text nor its filters are ever saved.
                 Action::BpQuery(text) => self.bp_query = widgets::cut_search_text(text),
                 Action::BpFilter(filter) => self.bp_filter = filter,
+                Action::BpKind(kind) => self.bp_narrow.kind = model::kept_kind(kind, &self.bp_kinds),
+                Action::BpObtainable(on) => self.bp_narrow.obtainable_only = on,
                 // A screen opens over the one shown. Opening a blueprint's screen from
                 // anything but a screen of that same blueprint asks for its detail, and opening
                 // a mission's screen for its blueprints (again, with the ETag, when read before).
@@ -2501,7 +2517,8 @@ impl Overlay {
 
     /// The top of the blueprints card, above what scrolls. On the list: "adquiridas N de M"
     /// (when the server sends the counts), the card's own search field (lit like the overlay's
-    /// main one), and the filter Todas / Adquiridas / Não adquiridas. On a blueprint's screen:
+    /// main one), the filter Todas / Adquiridas / Não adquiridas, and under it the kind
+    /// drop-down (when the index has kinds) and "Só as obtíveis". On a blueprint's screen:
     /// `bp_screen_top`; on a mission's: `mission_screen_top`.
     fn blueprints_top(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let s = self.text_scale;
@@ -2535,6 +2552,33 @@ impl Overlay {
                 if ui.add(b).clicked() && !on {
                     actions.push(Action::BpFilter(f));
                 }
+            }
+        });
+        ui.horizontal(|ui| {
+            // The drop-down's arrow follows the text too, in this row only.
+            let spacing = ui.spacing_mut();
+            spacing.icon_width *= s;
+            spacing.icon_width_inner *= s;
+            spacing.icon_spacing *= s;
+            if !self.bp_kinds.is_empty() {
+                let every = tr!("All types", "Todos os tipos");
+                let mut kind = self.bp_narrow.kind.clone();
+                let selected = RichText::new(kind.as_deref().unwrap_or(every)).size(SMALL * s).color(if kind.is_some() { BRASS } else { MUTED });
+                egui::ComboBox::from_id_salt("bp-kind").width(BP_KIND_WIDTH * s).selected_text(selected).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut kind, None, RichText::new(every).size(SMALL * s));
+                    for k in &self.bp_kinds {
+                        ui.selectable_value(&mut kind, Some(k.clone()), RichText::new(k).size(SMALL * s));
+                    }
+                });
+                if kind != self.bp_narrow.kind {
+                    actions.push(Action::BpKind(kind));
+                }
+            }
+            let on = self.bp_narrow.obtainable_only;
+            let label = RichText::new(tr!("Obtainable only", "Só as obtíveis")).size(SMALL * s).color(if on { BRASS } else { MUTED });
+            let b = if on { egui::Button::new(label).stroke(egui::Stroke::new(1.0_f32, BRASS)) } else { egui::Button::new(label) };
+            if ui.add(b).on_hover_text(tr!("hide the blueprints nothing in the game gives", "esconde as blueprints que nada no jogo dá")).clicked() {
+                actions.push(Action::BpObtainable(!on));
             }
         });
         ui.add_space(2.0 * s);
@@ -2921,15 +2965,16 @@ impl Overlay {
     /// search text, the filter, the index or the data changed.
     fn bp_rows(&self, index: &OverlayIndex, d: &OverlayData) -> Rc<Vec<(usize, model::BpHave)>> {
         let mut cache = self.bp_list.borrow_mut();
-        if let Some((query, filter, rev, rows)) = cache.as_ref()
+        if let Some((query, filter, narrow, rev, rows)) = cache.as_ref()
             && *query == self.bp_query
             && *filter == self.bp_filter
+            && *narrow == self.bp_narrow
             && *rev == self.bp_rev
         {
             return rows.clone();
         }
-        let rows = Rc::new(model::blueprint_list(&index.blueprints, &self.bp_query, self.bp_filter, d.acquired_blueprints.as_deref()));
-        *cache = Some((self.bp_query.clone(), self.bp_filter, self.bp_rev, rows.clone()));
+        let rows = Rc::new(model::blueprint_list(&index.blueprints, &self.bp_query, self.bp_filter, &self.bp_narrow, d.acquired_blueprints.as_deref()));
+        *cache = Some((self.bp_query.clone(), self.bp_filter, self.bp_narrow.clone(), self.bp_rev, rows.clone()));
         rows
     }
 
@@ -2969,7 +3014,8 @@ impl Overlay {
         }
         let rows = self.bp_rows(index, d);
         if rows.is_empty() {
-            empty(ui, tr!("No blueprint found.", "Nenhuma blueprint encontrada."), s);
+            let filtered = self.bp_filter != model::BpFilter::All || self.bp_narrow != model::BpNarrow::default();
+            empty(ui, if filtered { tr!("No blueprint matches these filters.", "Nenhuma blueprint com esses filtros.") } else { tr!("No blueprint found.", "Nenhuma blueprint encontrada.") }, s);
             return;
         }
         let row_h = ui.spacing().interact_size.y.max((BODY + 6.0) * s);
