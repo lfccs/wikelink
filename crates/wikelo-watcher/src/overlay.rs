@@ -2518,7 +2518,7 @@ impl Overlay {
     /// The top of the blueprints card, above what scrolls. On the list: "adquiridas N de M"
     /// (when the server sends the counts), the card's own search field (lit like the overlay's
     /// main one), the filter Todas / Adquiridas / Não adquiridas, and under it the kind
-    /// drop-down (when the index has kinds) and "Só as obtíveis". On a blueprint's screen:
+    /// drop-down (when the index has kinds) and "Adquiríveis". On a blueprint's screen:
     /// `bp_screen_top`; on a mission's: `mission_screen_top`.
     fn blueprints_top(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let s = self.text_scale;
@@ -2575,7 +2575,7 @@ impl Overlay {
                 }
             }
             let on = self.bp_narrow.obtainable_only;
-            let label = RichText::new(tr!("Obtainable only", "Só as obtíveis")).size(SMALL * s).color(if on { BRASS } else { MUTED });
+            let label = RichText::new(tr!("Obtainable", "Adquiríveis")).size(SMALL * s).color(if on { BRASS } else { MUTED });
             let b = if on { egui::Button::new(label).stroke(egui::Stroke::new(1.0_f32, BRASS)) } else { egui::Button::new(label) };
             if ui.add(b).on_hover_text(tr!("hide the blueprints nothing in the game gives", "esconde as blueprints que nada no jogo dá")).clicked() {
                 actions.push(Action::BpObtainable(!on));

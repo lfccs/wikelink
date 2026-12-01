@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3
+
+- **Shorter label on the Blueprints card.** The **Obtainable only** toggle now reads **Obtainable**.
+- **Updated signature library.** `ed25519-dalek` 3 with `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620; the 0.2.2 build was not affected).
+
 ## 0.2.2
 
 - **More filters on the Blueprints card.** Under **All**, **Acquired**, **Not acquired**, a drop-down keeps one type of blueprint (**All types**, or one of the kinds the rows show: `Weapon`, `Armour`…), and **Obtainable only** hides the blueprints nothing in the game gives (the "not available" ones; a default one counts as obtainable). They combine with each other, with the search and with **Acquired** / **Not acquired**, last for the session like the rest of the card's filter, and a type no longer in the list falls back to **All types**. When they leave nothing, the card says "No blueprint matches these filters."
