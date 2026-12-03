@@ -177,6 +177,8 @@ const BP_STATE_WIDTH: f32 = 112.0;
 const BP_KIND_WIDTH: f32 = 150.0;
 /// Width of the move picker, before the text size.
 const MOVER_WIDTH: f32 = 300.0;
+/// Width of the move picker's quantity field, before the text size.
+const MOVER_QTY_WIDTH: f32 = 56.0;
 /// Hover text of "Hide": what it does and how the overlay comes back.
 fn hide_hint() -> &'static str {
     tr!("Hides the overlay (like Alt+Shift+F9). Comes back with Alt+Shift+F9 or from the tray icon: Show the overlay", "Esconde o overlay (como Alt+Shift+F9). Volta com Alt+Shift+F9 ou pelo ícone da bandeja: Mostrar o overlay")
@@ -254,6 +256,12 @@ fn mover_id() -> egui::Id {
 /// many rows the picker lists (an automatic id would follow the widgets added before it).
 fn mover_filter_id() -> egui::Id {
     egui::Id::new("wikelist-mover-filter")
+}
+
+/// The move picker's quantity field: a fixed id too, since the keyboard goes to it when the
+/// picker opens (the quantity starts at zero, so it is what is typed first).
+fn mover_qty_id() -> egui::Id {
+    egui::Id::new("wikelist-mover-qty")
 }
 
 /// A layer of the open overlay's top order.
@@ -1059,7 +1067,7 @@ struct Mover {
     from_name: String,
     /// What the line holds (whole units): the most that can be moved.
     max: i64,
-    /// How many to move (all of the line at first).
+    /// How many to move: none at first, then what is typed or stepped, up to `max`.
     qty: i64,
     /// The text filtering the channel's locations.
     filter: String,
@@ -2109,12 +2117,12 @@ impl Overlay {
                 Action::OpenMover(m) => {
                     let same = self.mover.as_ref().is_some_and(|open| open.key == m.key);
                     self.mover = if same { None } else { Some(*m) };
-                    // A picker that opens takes the keyboard for its filter at once.
+                    // A picker that opens takes the keyboard for its quantity at once.
                     self.focus_mover = self.mover.is_some();
                 }
                 Action::MoverQty(n) => {
                     if let Some(m) = &mut self.mover {
-                        m.qty = n.clamp(1, m.max.max(1));
+                        m.qty = n.clamp(0, m.max.max(0));
                     }
                 }
                 Action::MoverFilter(text) => {
@@ -2656,7 +2664,7 @@ impl Overlay {
                                     from: line.location.clone(),
                                     from_name: line.name.clone(),
                                     max,
-                                    qty: max,
+                                    qty: 0,
                                     filter: String::new(),
                                     anchor: r.rect,
                                 })));
@@ -2692,7 +2700,8 @@ impl Overlay {
         let holding = model::stack_places(&stacks);
         let locations = self.locations.held().unwrap_or(&[]);
         let targets = model::move_targets(&m.from, &kept, &holding, names, locations, &m.filter);
-        let off = self.move_off(&m.item_id);
+        // Nothing to move while the quantity is still zero.
+        let off = self.move_off(&m.item_id).or((m.qty < 1).then(|| tr!("choose how many first", "escolha quantos primeiro")));
         let shown = egui::Area::new(mover_id()).order(egui::Order::Foreground).fixed_pos(m.anchor.left_bottom() + egui::vec2(0.0, 4.0)).show(ctx, |ui| {
             scale_text(ui, s);
             card_frame(true).show(ui, |ui| {
@@ -2700,11 +2709,18 @@ impl Overlay {
                 let from = trf!("{} · from {}", "{} · de {}", m.name, m.from_name);
                 ui.horizontal(|ui| card_title(ui, tr!("Move", "Mover"), Some(from.as_str()), s));
                 ui.horizontal(|ui| {
-                    let minus = ui.push_id("minus", |ui| small_button(ui, m.qty > 1, "-", s)).inner.on_hover_text("-1 (Shift: -10)");
+                    let minus = ui.push_id("minus", |ui| small_button(ui, m.qty > 0, "-", s)).inner.on_hover_text("-1 (Shift: -10)");
                     if let Some(step) = press_step(ui, &minus) {
                         actions.push(Action::MoverQty(m.qty - step));
                     }
-                    ui.label(RichText::new(m.qty.to_string()).color(TEXT_BRIGHT).strong());
+                    // The quantity is typed too: the field shows the number held (empty for
+                    // zero) and keeps only the digits typed, cut to what the line holds.
+                    let mut typed = if m.qty > 0 { m.qty.to_string() } else { String::new() };
+                    let field = egui::TextEdit::singleline(&mut typed).id(mover_qty_id()).text_color(TEXT_BRIGHT).hint_text(RichText::new("0").color(FIELD_HINT)).desired_width(MOVER_QTY_WIDTH * s).horizontal_align(egui::Align::Center);
+                    if ui.add(field).changed() {
+                        let digits: String = typed.chars().filter(char::is_ascii_digit).take(12).collect();
+                        actions.push(Action::MoverQty(digits.parse().unwrap_or(0)));
+                    }
                     let plus = ui.push_id("plus", |ui| small_button(ui, m.qty < m.max, "+", s)).inner.on_hover_text("+1 (Shift: +10)");
                     if let Some(step) = press_step(ui, &plus) {
                         actions.push(Action::MoverQty(m.qty + step));
@@ -4012,13 +4028,13 @@ impl eframe::App for Overlay {
                     areas.move_to_top(top_layer(results_up_id()));
                 }
             });
-            // A picker that has just opened: its filter field gets the keyboard before it is
+            // A picker that has just opened: its quantity field gets the keyboard before it is
             // drawn, this very frame (the field's id is fixed, so it keeps it afterwards). Open,
             // the keyboard goes back to it whenever nothing has it (the first frame of a new
             // area is a sizing pass whose widgets cannot hold the focus).
             let just_opened = std::mem::take(&mut self.focus_mover);
             if self.mover.is_some() && (just_opened || ctx.memory(|m| m.focused().is_none())) {
-                ctx.memory_mut(|m| m.request_focus(mover_filter_id()));
+                ctx.memory_mut(|m| m.request_focus(mover_qty_id()));
             }
             // The move picker over the cards and the results it was opened from.
             if let Some(rect) = self.mover_popup(ctx, &mut actions) {

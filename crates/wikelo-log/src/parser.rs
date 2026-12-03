@@ -78,8 +78,37 @@ pub enum LogEvent {
     /// location (`Stanton2_Orison`, `RR_CRU_LEO`): where the player's local inventory is.
     /// An emporium line gives this one and then [`LogEvent::AtEmporium`] (see `parse_all`).
     AtLocation { at: String, location_class: String },
-    /// `<Add Inventory Management Move> ... Type[Move|Store|Drop|Interaction] ... ItemClass[<class>]`
-    ItemMoved { at: String, nickname: String, move_type: String, source: String, target: String, item_class: String },
+    /// `<Add Inventory Management Move> New Request[N] Player[..] Type[Move|Split|Stack|Store|..]
+    /// SourceInventory[..] TargetInventory[..] ItemClass[<class>]`, or `ItemClass[[A] [B] ]` for a
+    /// "move all" (`move_all`, one entry per class). Only the start of a move: the inventories
+    /// here can be `INVALID` (Split, Store); [`LogEvent::MoveQueued`] has the real ones and the
+    /// amount, [`LogEvent::MoveCompleted`] says whether it happened.
+    ItemMoved {
+        at: String,
+        nickname: String,
+        request: u64,
+        move_type: String,
+        source: String,
+        target: String,
+        item_classes: Vec<String>,
+        move_all: bool,
+    },
+    /// `<Inventory Mgmt Request Queued> Queued Request[N] Type[..] for '..' [..] Source Inventory[..]
+    /// Target Inventory[..]. Source[<class>|NULL] amount[A] ... Item[NONE|<class>_<entityId>]`.
+    /// `source_class` is `None` for `NULL` (a "move all", a Store, a query); `item` is the stored
+    /// entity of a Store, `None` for `NONE`.
+    MoveQueued {
+        at: String,
+        request: u64,
+        move_type: String,
+        source: String,
+        target: String,
+        source_class: Option<String>,
+        amount: u64,
+        item: Option<String>,
+    },
+    /// `<Player Inventory Request Complete> Request[N] for '..' [..] Type[..] Result[Succeed|..]`
+    MoveCompleted { at: String, request: u64, move_type: String, result: String },
     /// `<MissionShared> Received share push message: ownerId[<geid>] - missionId[<uuid>]` — another
     /// player shared their mission with us; `owner_id` is their GEID. Our own missions never
     /// produce this line, so it is what tells a shared mission from one we accepted ourselves
@@ -102,6 +131,8 @@ impl LogEvent {
             | LogEvent::AtEmporium { at, .. }
             | LogEvent::AtLocation { at, .. }
             | LogEvent::ItemMoved { at, .. }
+            | LogEvent::MoveQueued { at, .. }
+            | LogEvent::MoveCompleted { at, .. }
             | LogEvent::MissionShared { at, .. } => at,
         }
     }
@@ -169,6 +200,8 @@ pub struct LineParser {
     at_emporium: Regex,
     at_location: Regex,
     item_moved: Regex,
+    move_queued: Regex,
+    move_completed: Regex,
     shared: Regex,
 }
 
@@ -197,7 +230,10 @@ impl LineParser {
             blueprint: rx(r#"^<[^<>]+> \[Notice\] <SHUDEvent_OnNotification> Added notification "Received Blueprint: (?P<name>.*?):?\s*"\s*\[\d+\]"#),
             at_emporium: rx(r"<RequestLocationInventory> Player\[(?P<nick>[^\]]+)\] requested inventory for Location\[(?P<loc>TheCollector[A-Za-z]*_Stanton\d+)\]"),
             at_location: rx(r"<RequestLocationInventory> Player\[(?P<nick>[^\]]+)\] requested inventory for Location\[(?P<loc>[A-Za-z0-9_.-]{1,128})\]"),
-            item_moved: rx(r"<Add Inventory Management Move> New Request\[\d+\] Player\[(?P<nick>[^\]]+)\] Type\[(?P<ty>\w+)\] SourceInventory\[(?P<src>[^\]]*)\] TargetInventory\[(?P<dst>[^\]]*)\] ItemClass\[(?P<class>[^\]]*)\]"),
+            // ItemClass is one class, or for a "move all" a list of bracketed classes: `[[A] [B] ]`.
+            item_moved: rx(r"<Add Inventory Management Move> New Request\[(?P<req>\d{1,18})\] Player\[(?P<nick>[^\]]+)\] Type\[(?P<ty>\w+)\] SourceInventory\[(?P<src>[^\]]*)\] TargetInventory\[(?P<dst>[^\]]*)\] ItemClass\[(?P<class>(?:\s*\[[^\[\]]*\])+\s*|[^\[\]]*)\]"),
+            move_queued: rx(r"<Inventory Mgmt Request Queued> Queued Request\[(?P<req>\d{1,18})\] Type\[(?P<ty>\w+)\] for '[^']*' \[\d*\] Source Inventory\[(?P<src>[^\]]*)\] Target Inventory\[(?P<dst>[^\]]*)\]\. Source\[(?P<sclass>[^\]]*)\] amount\[(?P<amount>\d{1,18})\] rank\[[^\]]*\]\. Target\[[^\]]*\] amount\[\d*\] rank\[[^\]]*\]\. Item\[(?P<item>[^\]]*)\]"),
+            move_completed: rx(r"<Player Inventory Request Complete> Request\[(?P<req>\d{1,18})\] for '[^']*' \[\d*\] Type\[(?P<ty>\w+)\] Result\[(?P<res>\w*)\]"),
             shared: rx(r"<MissionShared> Received share push message: ownerId\[(?P<owner>\d+)\] - missionId\[(?P<mid>[0-9a-fA-F-]{36})\]"),
         }
     }
@@ -340,17 +376,48 @@ impl LineParser {
             && let Some(c) = self.item_moved.captures(line)
         {
             let class = c["class"].trim();
-            if class.is_empty() {
+            let move_all = class.starts_with('[');
+            let item_classes: Vec<String> = if move_all {
+                class.split(['[', ']']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+            } else if class.is_empty() {
+                Vec::new()
+            } else {
+                vec![class.to_string()]
+            };
+            // A query (`ItemClass[]`) moves nothing.
+            if item_classes.is_empty() {
                 return None;
             }
             return Some(LogEvent::ItemMoved {
                 at,
                 nickname: c["nick"].to_string(),
+                request: c["req"].parse().ok()?,
                 move_type: c["ty"].to_string(),
                 source: c["src"].to_string(),
                 target: c["dst"].to_string(),
-                item_class: class.to_string(),
+                item_classes,
+                move_all,
             });
+        }
+        if line.contains("<Inventory Mgmt Request Queued>")
+            && let Some(c) = self.move_queued.captures(line)
+        {
+            let named = |s: &str| Some(s.trim()).filter(|s| !s.is_empty() && *s != "NULL" && *s != "NONE").map(str::to_string);
+            return Some(LogEvent::MoveQueued {
+                at,
+                request: c["req"].parse().ok()?,
+                move_type: c["ty"].to_string(),
+                source: c["src"].to_string(),
+                target: c["dst"].to_string(),
+                source_class: named(&c["sclass"]),
+                amount: c["amount"].parse().ok()?,
+                item: named(&c["item"]),
+            });
+        }
+        if line.contains("<Player Inventory Request Complete>")
+            && let Some(c) = self.move_completed.captures(line)
+        {
+            return Some(LogEvent::MoveCompleted { at, request: c["req"].parse().ok()?, move_type: c["ty"].to_string(), result: c["res"].to_string() });
         }
         None
     }
@@ -521,6 +588,69 @@ mod tests {
         assert_eq!(p.parse_all(MOVED).len(), 1);
     }
 
+    const MOVE_ALL: &str = "<2026-12-03T17:03:47.152Z> [Notice] <Add Inventory Management Move> New Request[18] Player[TestPilot] Type[Move] SourceInventory[900000000001:Container:0] TargetInventory[123456789012:Location:1105811199] ItemClass[[Drink_bottle_cruz_01_lux_a] [Carryable_1H_CY_banu_favour_Wikelo] ] StoredEntity[NULL] LocallyDetached[No] LocalAttached[NULL, ] PendingMoves[1, ] Caller[CSCLocalPlayerPersonalThoughtComponent::HandleComponentEvent] [Team_CoreGameplayFeatures][Inventory]";
+    const QUEUED: &str = "<2026-12-03T17:03:42.348Z> [Notice] <Inventory Mgmt Request Queued> Queued Request[15] Type[Move] for 'TestPilot' [123456789012] Source Inventory[123456789012:Location:1105811199] Target Inventory[900000000001:Container:0]. Source[Carryable_1H_CY_banu_favour_Wikelo] amount[24] rank[amsnfbkcxmhxn]. Target[NULL] amount[0] rank[amsvfhbcmmupu]. Item[NONE] action[None]. RequestInProgress[0] CurrentProcess[] [Team_CoreGameplayFeatures][Inventory]";
+    const QUEUED_STORE: &str = "<2026-12-03T18:27:24.517Z> [Notice] <Inventory Mgmt Request Queued> Queued Request[88] Type[Store] for 'TestPilot' [123456789012] Source Inventory[INVALID] Target Inventory[900000000001:Container:0]. Source[NULL] amount[0] rank[]. Target[NULL] amount[0] rank[]. Item[Drink_bottle_cruz_01_lux_a_968863751364] action[None]. RequestInProgress[0] CurrentProcess[] [Team_CoreGameplayFeatures][Inventory]";
+    const COMPLETE: &str = "<2026-12-03T17:03:42.841Z> [Notice] <Player Inventory Request Complete> Request[15] for 'TestPilot' [123456789012] Type[Move] Result[Succeed] Item[0] CanLockQueue[Yes]. [Team_CoreGameplayFeatures][Inventory]";
+    const QUERY: &str = "<2026-12-03T17:11:12.766Z> [Notice] <Add Inventory Management Move> New Request[31] Player[TestPilot] Type[QueryInventory] SourceInventory[900000000001:Container:0] TargetInventory[INVALID] ItemClass[] StoredEntity[NULL] LocallyDetached[No] LocalAttached[NULL, ] PendingMoves[1, ] Caller[CSCLocalPlayerPersonalThoughtComponent::RequestInventoryData] [Team_CoreGameplayFeatures][Inventory]";
+
+    #[test]
+    fn parses_move_all_list_into_every_class() {
+        let p = LineParser::new();
+        match p.parse(MOVE_ALL).unwrap() {
+            LogEvent::ItemMoved { request, item_classes, move_all, source, target, .. } => {
+                assert_eq!(request, 18);
+                assert_eq!(item_classes, vec!["Drink_bottle_cruz_01_lux_a".to_string(), "Carryable_1H_CY_banu_favour_Wikelo".to_string()]);
+                assert!(move_all);
+                assert_eq!(source, "900000000001:Container:0");
+                assert_eq!(target, "123456789012:Location:1105811199");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // A one-class list is still a "move all".
+        let one = MOVE_ALL.replace("[Drink_bottle_cruz_01_lux_a] ", "");
+        assert!(matches!(p.parse(&one), Some(LogEvent::ItemMoved { item_classes, move_all: true, .. }) if item_classes == ["Carryable_1H_CY_banu_favour_Wikelo"]));
+        // A query names no class: no event.
+        assert!(p.parse(QUERY).is_none());
+    }
+
+    #[test]
+    fn parses_queued_and_completed() {
+        let p = LineParser::new();
+        assert_eq!(
+            p.parse(QUEUED).unwrap(),
+            LogEvent::MoveQueued {
+                at: "2026-12-03T17:03:42.348Z".into(),
+                request: 15,
+                move_type: "Move".into(),
+                source: "123456789012:Location:1105811199".into(),
+                target: "900000000001:Container:0".into(),
+                source_class: Some("Carryable_1H_CY_banu_favour_Wikelo".into()),
+                amount: 24,
+                item: None,
+            }
+        );
+        assert_eq!(
+            p.parse(QUEUED_STORE).unwrap(),
+            LogEvent::MoveQueued {
+                at: "2026-12-03T18:27:24.517Z".into(),
+                request: 88,
+                move_type: "Store".into(),
+                source: "INVALID".into(),
+                target: "900000000001:Container:0".into(),
+                source_class: None,
+                amount: 0,
+                item: Some("Drink_bottle_cruz_01_lux_a_968863751364".into()),
+            }
+        );
+        assert_eq!(
+            p.parse(COMPLETE).unwrap(),
+            LogEvent::MoveCompleted { at: "2026-12-03T17:03:42.841Z".into(), request: 15, move_type: "Move".into(), result: "Succeed".into() }
+        );
+        // The later summary line is a different message.
+        assert!(p.parse("<2026-12-03T18:26:59.726Z> [Notice] <Inventory Request Completed> Request[81] Player[TestPilot] Result[succeed] Elapsed[1.192500] PendingMoves[1] [Team_CoreGameplayFeatures][Inventory]").is_none());
+    }
+
     #[test]
     fn location_events_serialize_with_their_kind() {
         let ev = LogEvent::AtLocation { at: "t".into(), location_class: "Stanton2_Orison".into() };
@@ -539,9 +669,11 @@ mod tests {
             }
         );
         match p.parse(MOVED).unwrap() {
-            LogEvent::ItemMoved { move_type, item_class, .. } => {
+            LogEvent::ItemMoved { request, move_type, item_classes, move_all, .. } => {
+                assert_eq!(request, 8);
                 assert_eq!(move_type, "Move");
-                assert_eq!(item_class, "behr_optics_rdot_x1_s1");
+                assert_eq!(item_classes, vec!["behr_optics_rdot_x1_s1".to_string()]);
+                assert!(!move_all);
             }
             other => panic!("unexpected {other:?}"),
         }

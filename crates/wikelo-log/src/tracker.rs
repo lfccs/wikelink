@@ -57,12 +57,65 @@ pub enum TrackerOutput {
     /// Where the player's local inventory is (`Stanton2_Orison`, `RR_CRU_LEO`; a dataset
     /// `Location` id). Sent every time the game logs it, repeats included.
     AtLocation { at: String, location_class: String },
-    ItemMoved { at: String, move_type: String, item_class: String, source: String, target: String },
+    /// A completed (`Result[Succeed]`) inventory move, one per item class. `at` is the time of
+    /// the completion; `source`/`target` are the inventories of the queued request
+    /// (`<playerId>:Location:<n>`, `<id>:Container:0` or `INVALID`). The fields after `target`
+    /// are newer and only serialized when present, so servers that predate them still accept
+    /// the event: `request` is the game's request number (unique only among nearby lines),
+    /// `amount` the quantity moved (absent for a "move all", 1 for a Store), `location` the
+    /// `Location` id (`Stanton2_Orison`) when either side is a location inventory and the
+    /// place is known, `move_all` true for a "move all", which sends one event per class.
+    ItemMoved {
+        at: String,
+        move_type: String,
+        item_class: String,
+        source: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        move_all: bool,
+    },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Whether an inventory id (`<playerId>:Location:<n>`) is a station/location inventory.
+pub fn is_location_inventory(inventory: &str) -> bool {
+    inventory.contains(":Location:")
+}
+
+/// Most moves held at once while waiting for their completion line; past this the oldest goes.
+const PENDING_MOVES_MAX: usize = 64;
+
+/// A move seen in `<Add Inventory Management Move>`, held until its completion line.
+#[derive(Debug, Clone)]
+struct PendingMove {
+    /// Order of arrival, to drop the oldest when too many are held.
+    seq: u64,
+    move_type: String,
+    item_classes: Vec<String>,
+    move_all: bool,
+    /// From the queued line: (source, target, amount). `None` until it arrives.
+    queued: Option<(String, String, Option<u64>)>,
 }
 
 #[derive(Debug, Default)]
 pub struct MissionTracker {
     missions: HashMap<String, MissionState>,
+    /// Moves waiting for their completion line, by request number.
+    pending_moves: HashMap<u64, PendingMove>,
+    pending_seq: u64,
+    /// The last place whose location inventory the game opened (`<RequestLocationInventory>`);
+    /// the player can only use the inventory of where they are, so it names any `:Location:`
+    /// inventory of a later move.
+    pub location: Option<String>,
     pub changelist: Option<String>,
     pub nickname: Option<String>,
     /// Our own GEID, from the login line.
@@ -76,10 +129,25 @@ impl MissionTracker {
         Self::default()
     }
 
-    /// Forget per-session state (missions), keep identity.
+    /// Forget per-session state (missions, held moves, the last location), keep identity.
     pub fn reset_session(&mut self) {
         self.missions.clear();
         self.last_complete = None;
+        self.pending_moves.clear();
+        self.location = None;
+    }
+
+    /// Holds a move until its completion line; a request number already held is a reuse
+    /// (the numbers restart), so the older move is dropped.
+    fn hold_move(&mut self, request: u64, mut mv: PendingMove) {
+        if !self.pending_moves.contains_key(&request) && self.pending_moves.len() >= PENDING_MOVES_MAX
+            && let Some(oldest) = self.pending_moves.iter().min_by_key(|(_, m)| m.seq).map(|(r, _)| *r)
+        {
+            self.pending_moves.remove(&oldest);
+        }
+        self.pending_seq += 1;
+        mv.seq = self.pending_seq;
+        self.pending_moves.insert(request, mv);
     }
 
     pub fn active_wikelo(&self) -> Vec<&MissionState> {
@@ -196,13 +264,61 @@ impl MissionTracker {
                 out.push(TrackerOutput::BlueprintReceived { at, name, mission_id });
             }
             LogEvent::AtEmporium { at, location_class, .. } => {
+                // Normally `parse_all` already gave the AtLocation; a caller of `parse` alone
+                // still gets the place remembered.
+                self.location = Some(location_class.clone());
                 out.push(TrackerOutput::AtEmporium { at, location_class });
             }
             LogEvent::AtLocation { at, location_class } => {
+                self.location = Some(location_class.clone());
                 out.push(TrackerOutput::AtLocation { at, location_class });
             }
-            LogEvent::ItemMoved { at, move_type, item_class, source, target, .. } => {
-                out.push(TrackerOutput::ItemMoved { at, move_type, item_class, source, target });
+            LogEvent::ItemMoved { request, move_type, item_classes, move_all, .. } => {
+                // A query moves nothing (the parser already drops it: it names no class).
+                if move_type != "QueryInventory" {
+                    self.hold_move(request, PendingMove { seq: 0, move_type, item_classes, move_all, queued: None });
+                }
+            }
+            LogEvent::MoveQueued { request, move_type, source, target, source_class, amount, .. } => {
+                // Only the queued line of a held move counts: the same number of another kind
+                // of request (the freight elevator counts on its own) is not about it.
+                if let Some(m) = self.pending_moves.get_mut(&request)
+                    && m.move_type == move_type
+                    && m.queued.is_none()
+                    && (m.move_all || source_class.as_ref().is_none_or(|c| m.item_classes.contains(c)))
+                {
+                    let amount = if m.move_all {
+                        None
+                    } else if move_type == "Store" {
+                        // A Store puts away the one entity in hand (`Source[NULL] amount[0]`).
+                        Some(1)
+                    } else {
+                        Some(amount).filter(|a| *a > 0 && source_class.is_some())
+                    };
+                    m.queued = Some((source, target, amount));
+                }
+            }
+            LogEvent::MoveCompleted { at, request, move_type, result } => {
+                if self.pending_moves.get(&request).is_some_and(|m| m.move_type == move_type)
+                    && let Some(m) = self.pending_moves.remove(&request)
+                    && result == "Succeed"
+                    && let Some((source, target, amount)) = m.queued
+                {
+                    let location = if is_location_inventory(&source) || is_location_inventory(&target) { self.location.clone() } else { None };
+                    for item_class in m.item_classes {
+                        out.push(TrackerOutput::ItemMoved {
+                            at: at.clone(),
+                            move_type: move_type.clone(),
+                            item_class,
+                            source: source.clone(),
+                            target: target.clone(),
+                            request: Some(request),
+                            amount,
+                            location: location.clone(),
+                            move_all: m.move_all,
+                        });
+                    }
+                }
             }
         }
         out
@@ -226,16 +342,256 @@ mod tests {
     use super::*;
     use crate::parser::LineParser;
 
-    fn feed(lines: &[&str]) -> Vec<TrackerOutput> {
+    fn feed<S: AsRef<str>>(lines: &[S]) -> Vec<TrackerOutput> {
         let p = LineParser::new();
         let mut t = MissionTracker::new();
         let mut out = Vec::new();
         for l in lines {
-            for ev in p.parse_all(l) {
+            for ev in p.parse_all(l.as_ref()) {
                 out.extend(t.apply(ev));
             }
         }
         out
+    }
+
+    // Inventory lines in the shapes of LIVE 4.10.201 (made-up player and ids).
+    const STATION: &str = "123456789012:Location:1105811199";
+    const BACKPACK: &str = "900000000001:Container:0";
+
+    fn at_orison(ts: &str) -> String {
+        format!("<{ts}> [Notice] <RequestLocationInventory> Player[TestPilot] requested inventory for Location[Stanton2_Orison] [Team_CoreGameplayFeatures][Inventory]")
+    }
+
+    fn add(ts: &str, n: u64, ty: &str, src: &str, dst: &str, class: &str) -> String {
+        format!("<{ts}> [Notice] <Add Inventory Management Move> New Request[{n}] Player[TestPilot] Type[{ty}] SourceInventory[{src}] TargetInventory[{dst}] ItemClass[{class}] StoredEntity[NULL] LocallyDetached[No] LocalAttached[NULL, ] PendingMoves[1, ] Caller[CSCLocalPlayerPersonalThoughtComponent::OnInventoryMoveItemOntoUnoccupiedPosition] [Team_CoreGameplayFeatures][Inventory]")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queued(ts: &str, n: u64, ty: &str, src: &str, dst: &str, class: &str, amount: u64, item: &str) -> String {
+        format!("<{ts}> [Notice] <Inventory Mgmt Request Queued> Queued Request[{n}] Type[{ty}] for 'TestPilot' [123456789012] Source Inventory[{src}] Target Inventory[{dst}]. Source[{class}] amount[{amount}] rank[amsnfbkcxmhxn]. Target[NULL] amount[0] rank[amsvfhbcmmupu]. Item[{item}] action[None]. RequestInProgress[0] CurrentProcess[] [Team_CoreGameplayFeatures][Inventory]")
+    }
+
+    fn complete(ts: &str, n: u64, ty: &str, result: &str) -> String {
+        format!("<{ts}> [Notice] <Player Inventory Request Complete> Request[{n}] for 'TestPilot' [123456789012] Type[{ty}] Result[{result}] Item[0] CanLockQueue[Yes]. [Team_CoreGameplayFeatures][Inventory]")
+    }
+
+    fn moves(out: &[TrackerOutput]) -> Vec<&TrackerOutput> {
+        out.iter().filter(|o| matches!(o, TrackerOutput::ItemMoved { .. })).collect()
+    }
+
+    const FAVOUR: &str = "Carryable_1H_CY_banu_favour_Wikelo";
+
+    #[test]
+    fn a_completed_move_carries_amount_and_location() {
+        let out = feed(&[
+            at_orison("2026-12-03T17:03:40.000Z"),
+            add("2026-12-03T17:03:42.346Z", 15, "Move", STATION, BACKPACK, FAVOUR),
+            queued("2026-12-03T17:03:42.348Z", 15, "Move", STATION, BACKPACK, FAVOUR, 24, "NONE"),
+            complete("2026-12-03T17:03:42.841Z", 15, "Move", "Succeed"),
+        ]);
+        let m = moves(&out);
+        assert_eq!(
+            m,
+            vec![&TrackerOutput::ItemMoved {
+                at: "2026-12-03T17:03:42.841Z".into(),
+                move_type: "Move".into(),
+                item_class: FAVOUR.into(),
+                source: STATION.into(),
+                target: BACKPACK.into(),
+                request: Some(15),
+                amount: Some(24),
+                location: Some("Stanton2_Orison".into()),
+                move_all: false,
+            }]
+        );
+        assert_eq!(
+            serde_json::to_string(m[0]).unwrap(),
+            r#"{"kind":"itemMoved","at":"2026-12-03T17:03:42.841Z","move_type":"Move","item_class":"Carryable_1H_CY_banu_favour_Wikelo","source":"123456789012:Location:1105811199","target":"900000000001:Container:0","request":15,"amount":24,"location":"Stanton2_Orison"}"#
+        );
+    }
+
+    #[test]
+    fn old_and_new_shapes_of_the_event_deserialize() {
+        // What an older watcher sent still reads, the new fields left empty.
+        let old: TrackerOutput = serde_json::from_str(r#"{"kind":"itemMoved","at":"t","move_type":"Move","item_class":"x","source":"a","target":"b"}"#).unwrap();
+        assert!(matches!(old, TrackerOutput::ItemMoved { request: None, amount: None, location: None, move_all: false, .. }));
+        let new = TrackerOutput::ItemMoved {
+            at: "t".into(),
+            move_type: "Move".into(),
+            item_class: "x".into(),
+            source: "a".into(),
+            target: "b".into(),
+            request: Some(3),
+            amount: None,
+            location: Some("Stanton2_Orison".into()),
+            move_all: true,
+        };
+        assert_eq!(serde_json::from_str::<TrackerOutput>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+    }
+
+    #[test]
+    fn split_takes_its_inventories_from_the_queued_line() {
+        // The Add line says TargetInventory[INVALID]; the queued one, Location -> Location.
+        let out = feed(&[
+            at_orison("2026-12-03T17:03:50.000Z"),
+            add("2026-12-03T17:03:51.370Z", 19, "Split", STATION, "INVALID", FAVOUR),
+            queued("2026-12-03T17:03:51.373Z", 19, "Split", STATION, STATION, FAVOUR, 1, "NONE"),
+            complete("2026-12-03T17:03:51.902Z", 19, "Split", "Succeed"),
+        ]);
+        match moves(&out)[..] {
+            [TrackerOutput::ItemMoved { move_type, source, target, amount, location, move_all, .. }] => {
+                assert_eq!(move_type, "Split");
+                assert_eq!((source.as_str(), target.as_str()), (STATION, STATION));
+                assert_eq!(*amount, Some(1));
+                assert_eq!(location.as_deref(), Some("Stanton2_Orison"));
+                assert!(!move_all);
+            }
+            ref o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn stack_inside_the_backpack_has_no_location() {
+        let out = feed(&[
+            at_orison("2026-12-03T17:04:00.000Z"),
+            add("2026-12-03T17:04:01.331Z", 24, "Stack", BACKPACK, BACKPACK, FAVOUR),
+            queued("2026-12-03T17:04:01.333Z", 24, "Stack", BACKPACK, BACKPACK, FAVOUR, 22, "NONE"),
+            complete("2026-12-03T17:04:01.867Z", 24, "Stack", "Succeed"),
+        ]);
+        match moves(&out)[..] {
+            [TrackerOutput::ItemMoved { move_type, amount, location, .. }] => {
+                assert_eq!(move_type, "Stack");
+                assert_eq!(*amount, Some(22));
+                assert_eq!(*location, None, "no side is a location inventory");
+            }
+            ref o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn store_from_hand_moves_one() {
+        let bottle = "Drink_bottle_cruz_01_lux_a";
+        let out = feed(&[
+            add("2026-12-03T18:27:24.515Z", 88, "Store", "INVALID", "INVALID", bottle),
+            queued("2026-12-03T18:27:24.517Z", 88, "Store", "INVALID", BACKPACK, "NULL", 0, "Drink_bottle_cruz_01_lux_a_968863751364"),
+            complete("2026-12-03T18:27:25.023Z", 88, "Store", "Succeed"),
+        ]);
+        let m = moves(&out);
+        assert_eq!(m.len(), 1, "{out:?}");
+        assert_eq!(
+            serde_json::to_string(m[0]).unwrap(),
+            r#"{"kind":"itemMoved","at":"2026-12-03T18:27:25.023Z","move_type":"Store","item_class":"Drink_bottle_cruz_01_lux_a","source":"INVALID","target":"900000000001:Container:0","request":88,"amount":1}"#
+        );
+    }
+
+    #[test]
+    fn move_all_gives_one_event_per_class_without_amount() {
+        let list = format!("[Drink_bottle_cruz_01_lux_a] [{FAVOUR}] ");
+        let out = feed(&[
+            at_orison("2026-12-03T17:03:46.000Z"),
+            add("2026-12-03T17:03:47.152Z", 18, "Move", BACKPACK, STATION, &list),
+            queued("2026-12-03T17:03:47.154Z", 18, "Move", BACKPACK, STATION, "NULL", 0, "NONE"),
+            complete("2026-12-03T17:03:47.722Z", 18, "Move", "Succeed"),
+        ]);
+        let m = moves(&out);
+        let classes: Vec<&str> = m.iter().map(|o| match o {
+            TrackerOutput::ItemMoved { item_class, amount: None, move_all: true, .. } => item_class.as_str(),
+            o => panic!("{o:?}"),
+        }).collect();
+        assert_eq!(classes, vec!["Drink_bottle_cruz_01_lux_a", FAVOUR]);
+        assert_eq!(
+            serde_json::to_string(m[0]).unwrap(),
+            r#"{"kind":"itemMoved","at":"2026-12-03T17:03:47.722Z","move_type":"Move","item_class":"Drink_bottle_cruz_01_lux_a","source":"900000000001:Container:0","target":"123456789012:Location:1105811199","request":18,"location":"Stanton2_Orison","move_all":true}"#
+        );
+    }
+
+    #[test]
+    fn queries_move_nothing_and_leave_held_moves_alone() {
+        let out = feed(&[
+            "<2026-12-03T17:11:12.766Z> [Notice] <Add Inventory Management Move> New Request[31] Player[TestPilot] Type[QueryInventory] SourceInventory[900000000001:Container:0] TargetInventory[INVALID] ItemClass[] StoredEntity[NULL] LocallyDetached[No] LocalAttached[NULL, ] PendingMoves[1, ] Caller[CSCLocalPlayerPersonalThoughtComponent::RequestInventoryData] [Team_CoreGameplayFeatures][Inventory]".to_string(),
+            queued("2026-12-03T17:11:12.768Z", 31, "QueryInventory", BACKPACK, "INVALID", "NULL", 0, "NONE"),
+            complete("2026-12-03T17:11:13.109Z", 31, "QueryInventory", "Succeed"),
+            // A held move, then the freight elevator's own request 5 (a query) in between.
+            add("2026-12-03T17:45:13.000Z", 5, "Move", BACKPACK, STATION, FAVOUR),
+            queued("2026-12-03T17:45:13.403Z", 5, "QueryInventory", STATION, "INVALID", "NULL", 0, "NONE"),
+            queued("2026-12-03T17:45:13.404Z", 5, "Move", BACKPACK, STATION, FAVOUR, 3, "NONE"),
+            complete("2026-12-03T17:45:13.986Z", 5, "QueryInventory", "Succeed"),
+            complete("2026-12-03T17:45:14.100Z", 5, "Move", "Succeed"),
+        ]);
+        match moves(&out)[..] {
+            [TrackerOutput::ItemMoved { request, amount, location, .. }] => {
+                assert_eq!((*request, *amount), (Some(5), Some(3)));
+                assert_eq!(*location, None, "no location line was seen");
+            }
+            ref o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_or_unfinished_moves_are_not_sent() {
+        let out = feed(&[
+            at_orison("2026-12-03T17:00:00.000Z"),
+            // Failed.
+            add("2026-12-03T17:00:01.000Z", 40, "Move", STATION, BACKPACK, FAVOUR),
+            queued("2026-12-03T17:00:01.002Z", 40, "Move", STATION, BACKPACK, FAVOUR, 24, "NONE"),
+            complete("2026-12-03T17:00:01.500Z", 40, "Move", "Fail"),
+            // Never completed before the session ended; its completion after the new session
+            // start is not about it.
+            add("2026-12-03T17:00:02.000Z", 41, "Move", STATION, BACKPACK, FAVOUR),
+            queued("2026-12-03T17:00:02.002Z", 41, "Move", STATION, BACKPACK, FAVOUR, 24, "NONE"),
+            "<2026-12-03T18:00:00.000Z> BackupNameAttachment=\" Build(12913470) 13 Oct 26 (18 33 55)\"  -- used by backup system".to_string(),
+            complete("2026-12-03T18:00:01.000Z", 41, "Move", "Succeed"),
+            // Never queued: no inventories or amount to trust.
+            add("2026-12-03T18:00:02.000Z", 42, "Move", STATION, BACKPACK, FAVOUR),
+            complete("2026-12-03T18:00:02.500Z", 42, "Move", "Succeed"),
+            // A completion repeated after the move was sent is not sent again.
+            add("2026-12-03T18:00:03.000Z", 43, "Move", STATION, BACKPACK, FAVOUR),
+            queued("2026-12-03T18:00:03.002Z", 43, "Move", STATION, BACKPACK, FAVOUR, 2, "NONE"),
+            complete("2026-12-03T18:00:03.500Z", 43, "Move", "Succeed"),
+            complete("2026-12-03T18:00:03.600Z", 43, "Move", "Succeed"),
+        ]);
+        match moves(&out)[..] {
+            [TrackerOutput::ItemMoved { request, amount, location, .. }] => {
+                assert_eq!((*request, *amount), (Some(43), Some(2)));
+                assert_eq!(*location, None, "the session reset forgot the place");
+            }
+            ref o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reused_request_number_drops_the_older_move() {
+        let bottle = "Drink_bottle_cruz_01_lux_a";
+        let out = feed(&[
+            at_orison("2026-12-03T17:00:00.000Z"),
+            add("2026-12-03T17:00:01.000Z", 1, "Move", STATION, BACKPACK, FAVOUR),
+            queued("2026-12-03T17:00:01.002Z", 1, "Move", STATION, BACKPACK, FAVOUR, 24, "NONE"),
+            // Request 1 again (the numbers restarted): the first one never completes.
+            add("2026-12-03T17:05:00.000Z", 1, "Move", BACKPACK, STATION, bottle),
+            // A queued line naming another class is not this move's.
+            queued("2026-12-03T17:05:00.001Z", 1, "Move", STATION, BACKPACK, FAVOUR, 24, "NONE"),
+            queued("2026-12-03T17:05:00.002Z", 1, "Move", BACKPACK, STATION, bottle, 4, "NONE"),
+            complete("2026-12-03T17:05:00.500Z", 1, "Move", "Succeed"),
+        ]);
+        match moves(&out)[..] {
+            [TrackerOutput::ItemMoved { item_class, source, amount, .. }] => {
+                assert_eq!(item_class, bottle);
+                assert_eq!(source, BACKPACK);
+                assert_eq!(*amount, Some(4));
+            }
+            ref o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn held_moves_are_bounded() {
+        let p = LineParser::new();
+        let mut t = MissionTracker::new();
+        for n in 0..(PENDING_MOVES_MAX as u64 + 10) {
+            t.apply(p.parse(&add("2026-12-03T17:00:01.000Z", n, "Move", STATION, BACKPACK, FAVOUR)).unwrap());
+        }
+        assert_eq!(t.pending_moves.len(), PENDING_MOVES_MAX);
+        assert!(!t.pending_moves.contains_key(&0), "the oldest went first");
     }
 
     #[test]

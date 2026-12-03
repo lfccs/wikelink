@@ -502,6 +502,11 @@ impl Toasts {
             // Oldest first, so the newest ends up nearest the corner.
             fresh.sort_by(|a, b| a.at.cmp(&b.at));
             for n in fresh {
+                // A move the game logged without its quantity: the number is the player's to set.
+                if n.is_check() {
+                    self.push(tr!("Moved without a quantity", "Movido sem quantidade"), format!("{}{}", model::check_names(n), tr!(": set it by hand", ": ajuste manualmente")), true, now);
+                    continue;
+                }
                 let changes = model::changes_line(n);
                 let body = if changes.is_empty() { tr!("inventory updated", "inventário atualizado").to_string() } else { changes };
                 let title = if n.is_pending() { tr!("Pending on the site", "Pendente no site") } else { tr!("Recorded", "Registrado") };
@@ -1645,7 +1650,7 @@ mod tests {
     }
 
     fn notice(id: &str, at: &str, delta: f64) -> model::Notice {
-        model::Notice { id: id.into(), at: at.into(), status: "applied".into(), changes: vec![model::Change { name: "Wikelo Favor".into(), delta }] }
+        model::Notice { id: id.into(), at: at.into(), status: "applied".into(), changes: vec![model::Change { name: "Wikelo Favor".into(), delta }], kind: String::new() }
     }
 
     fn answer(notices: Vec<model::Notice>, at: Option<&str>) -> OverlayData {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4
+
+- **What you store at a station counts by itself.** The game logs every completed inventory move with the item and how many. Wikelink now sends them, and the site adds to your quantity at a station when an item enters that station's inventory and takes from it when one leaves (drag, shift-click, splitting a stack first, storing what is in your hand). Only station and location inventories count: backpack, armour, ship storage and loot boxes are not places. It works on LIVE, with the site's automatic mode on, and each move counts once, also the ones of the current game session that Wikelink sends again when it starts.
+- **A notice when the game gives no quantity.** A "move all" into or out of a station is logged without a number: the quantity is left alone and the overlay's records (and a toast) say `Wikelo Favor (Orison): moved without a quantity, set it by hand`. The freight elevator logs neither the item nor the quantity, so what goes through it is not counted.
+- **The moves in the overlay's records.** Each move that changed a quantity is listed with the others: `+24 Wikelo Favor (Orison)`.
+- **The move picker starts at zero and takes a typed number.** **move** on a place line no longer starts with everything the line holds: it opens at zero with the keyboard on the quantity, which can be typed (digits only, up to what the line holds) or stepped with **-** and **+** as before; the destinations stay off until there is a quantity.
+- **"Move all" lists are read right.** A move of several kinds of item at once used to reach the site as one item with a broken name; each item is now sent on its own.
+
 ## 0.2.3
 
 - **Shorter label on the Blueprints card.** The **Obtainable only** toggle now reads **Obtainable**.

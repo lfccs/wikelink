@@ -326,6 +326,10 @@ pub struct Notice {
     pub status: String,
     #[serde(deserialize_with = "lenient")]
     pub changes: Vec<Change>,
+    /// `check`: a move the game logged at a location without its quantity; the number there
+    /// is to be set by hand. Empty for every other notice (and from an older server).
+    #[serde(deserialize_with = "lenient")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -340,6 +344,11 @@ pub struct Change {
 impl Notice {
     pub fn is_pending(&self) -> bool {
         self.status.eq_ignore_ascii_case("pending")
+    }
+
+    /// A move without its quantity: the player sets the number.
+    pub fn is_check(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("check")
     }
 }
 
@@ -1017,6 +1026,7 @@ pub fn bound(d: &mut OverlayData) {
         cap(&mut n.id);
         cap(&mut n.at);
         cap(&mut n.status);
+        cap(&mut n.kind);
         n.changes.truncate(MAX_PER_ROW);
         for c in &mut n.changes {
             cap(&mut c.name);
@@ -1435,6 +1445,11 @@ pub fn changes_line(n: &Notice) -> String {
     n.changes.iter().map(|c| format!("{} {}", signed(c.delta), c.name)).collect::<Vec<_>>().join(", ")
 }
 
+/// The names of a `check` notice (`Wikelo Favor (Orison)`), without a number: it has none.
+pub fn check_names(n: &Notice) -> String {
+    n.changes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
 /// `22:10` in `offset` from an RFC 3339 timestamp; the raw text when it does not parse.
 pub fn hhmm(rfc3339: &str, offset: time::UtcOffset) -> String {
     match time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339) {
@@ -1448,6 +1463,9 @@ pub fn hhmm(rfc3339: &str, offset: time::UtcOffset) -> String {
 
 /// `22:10  +2 Wikelo Favor, -1 MG Scrip`, with `· pendente` for one waiting on the site.
 pub fn notice_line(n: &Notice, offset: time::UtcOffset) -> String {
+    if n.is_check() {
+        return format!("{}  {}{}", hhmm(&n.at, offset), check_names(n), tr!(": moved without a quantity, set it by hand", ": movido sem quantidade, ajuste manualmente"));
+    }
     let mut s = format!("{}  {}", hhmm(&n.at, offset), changes_line(n));
     if n.is_pending() {
         s.push_str(tr!(" · pending", " · pendente"));
@@ -2814,11 +2832,16 @@ mod tests {
             at: "2026-11-15T22:10:00Z".into(),
             status: "applied".into(),
             changes: vec![Change { name: "Wikelo Favor".into(), delta: 2.0 }, Change { name: "MG Scrip".into(), delta: -1.0 }],
+            kind: String::new(),
         };
         assert_eq!(changes_line(&n), "+2 Wikelo Favor, -1 MG Scrip");
         assert_eq!(notice_line(&n, utc), "22:10  +2 Wikelo Favor, -1 MG Scrip");
         let p = Notice { status: "pending".into(), ..n.clone() };
         assert_eq!(notice_line(&p, utc), "22:10  +2 Wikelo Favor, -1 MG Scrip · pendente");
+        // A move without its quantity: no number, and what to do about it.
+        let check = Notice { status: "pending".into(), kind: "check".into(), changes: vec![Change { name: "Wikelo Favor (Orison)".into(), delta: 0.0 }], ..n.clone() };
+        assert!(check.is_check() && !n.is_check());
+        assert_eq!(notice_line(&check, utc), "22:10  Wikelo Favor (Orison): movido sem quantidade, ajuste manualmente");
         let brt = time::UtcOffset::from_hms(-3, 0, 0).unwrap();
         assert_eq!(hhmm("2026-11-15T22:10:00Z", brt), "19:10");
         assert_eq!(hhmm("ontem", utc), "ontem");

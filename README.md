@@ -4,7 +4,7 @@ Wikelink (`wikelink.exe`) is the Windows program that runs on the PC where you p
 
 It does three things:
 
-- **Reads the game's `Game.log`** while you play and sends your mission events to your account (Wikelo contracts accepted, delivered, completed, the end of other missions that pay items the site tracks, and where you are). The site updates your inventory and completions by itself.
+- **Reads the game's `Game.log`** while you play and sends your mission events to your account (Wikelo contracts accepted, delivered, completed, the end of other missions that pay items the site tracks, where you are, and the items you put into or take out of a station's inventory, with how many). The site updates your inventory and completions by itself.
 - **Shows an overlay** over the game (optional): your pinned items, what is still missing, what is stored where you are, recent records, a search, and the channel's blueprints (which ones you have; opening one asks the site for its craft, which the overlay works out at the qualities you choose, and for the missions that give it).
 - **Sends the game data** when a new game version comes out (optional): it extracts contracts, items and icons from the installed `Data.p4k` and uploads a bundle.
 
@@ -22,7 +22,7 @@ It never opens, injects into or hooks the game process. The overlay is a separat
 
 It sends to Wikelist (`https://wikelist.net`), and nowhere else:
 
-- mission events from the `Game.log`, including the character name the log shows, plus a heartbeat with this PC's name, the channel (LIVE, PTU…) and Wikelink's version;
+- mission events and completed inventory moves (the item, how many, and the inventories it went between) from the `Game.log`, including the character name the log shows, plus a heartbeat with this PC's name, the channel (LIVE, PTU…) and Wikelink's version;
 - the blueprints found in the old logs (each one's name and when it was received), in the same request as the mission events;
 - if you turn it on, the game data extracted from your install;
 - the overlay's changes you make yourself (quantities, pins, moves between locations).
