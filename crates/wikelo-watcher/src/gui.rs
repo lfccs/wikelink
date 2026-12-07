@@ -146,6 +146,10 @@ struct Linking {
     copied: Option<Instant>,
 }
 
+/// Longest the window says "checking…" on its own after "Check versions now" (the background
+/// process looks for the request about once a second).
+const CHECK_ASKED_FOR: Duration = Duration::from_secs(30);
+
 /// How long "copied" shows after "Copy code".
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
@@ -166,6 +170,15 @@ struct App {
     game_up: bool,
     autostart: bool,
     status: Option<DaemonStatus>,
+    /// The last error the background process reported while it ran (kept after it is gone).
+    last_error: Option<String>,
+    /// This window is stopping the background process (stop, restart, sign out, update): its
+    /// going away is then expected.
+    stopping: bool,
+    /// "Check versions now" was clicked: when, and the summary shown then. "checking…" shows
+    /// until the status file has another summary (the background process writes its own
+    /// "checking…" as it starts), or [`CHECK_ASKED_FOR`] at most.
+    check_asked: Option<(Instant, Option<String>)>,
     log_tail: String,
     last_poll: Instant,
     /// What a background action is doing right now (disables the buttons).
@@ -202,6 +215,9 @@ impl App {
             game_up: false,
             autostart: agent::autostart_enabled(),
             status: None,
+            last_error: None,
+            stopping: false,
+            check_asked: None,
             log_tail: String::new(),
             last_poll: Instant::now() - Duration::from_secs(10),
             busy: None,
@@ -217,28 +233,43 @@ impl App {
             app.msg = Some((true, e));
         }
         app.poll();
-        if app.signed_in() {
-            // Saved session: make sure the server still accepts it, and ask it for the newest
-            // release while there (the daemon does the same daily; this covers a stopped one).
-            let cfg = app.cfg.clone();
-            let tx = app.tx.clone();
-            app.busy = Some(tr!("checking the session…", "verificando a sessão…").into());
-            std::thread::spawn(move || {
-                let _ = tx.send(Done::Session(agent::session_name(&cfg).map_err(|e| format!("{e:?}"))));
-                let _ = tx.send(Done::Update(agent::update_available(&cfg)));
-            });
-        }
+        app.check_session();
         app
+    }
+
+    /// Signed in: make sure the server still accepts the saved session, and ask it for the
+    /// newest release while there (the daemon does the same daily; this covers a stopped one).
+    fn check_session(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        self.busy = Some(tr!("checking the session…", "verificando a sessão…").into());
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Session(agent::session_name(&cfg).map_err(|e| format!("{e:?}"))));
+            let _ = tx.send(Done::Update(agent::update_available(&cfg)));
+        });
     }
 
     fn signed_in(&self) -> bool {
         !self.cfg.token.is_empty() && !self.cfg.server.is_empty()
     }
 
-    /// Re-read what the background process left on disk (cheap: three small files).
+    /// Re-read what the background process left on disk (cheap: three small files). A
+    /// background process that went away without this window stopping it (the session was
+    /// revoked, it was closed from the tray) says why when it left an error, and the session
+    /// is checked again: one the server no longer accepts brings "Sign in" back.
     fn poll(&mut self) {
         self.last_poll = Instant::now();
+        let was_running = self.running.is_some();
         self.running = agent::running_pid();
+        if was_running && self.running.is_none() && !self.stopping {
+            if let Some(e) = self.last_error.take() {
+                self.msg = Some((true, trf!("Wikelink stopped: {e}", "O Wikelink parou: {e}")));
+            }
+            self.check_session();
+        }
         let overlay_open = agent::overlay_running();
         if self.overlay_open && !overlay_open {
             self.overlay_preview = false;
@@ -246,6 +277,14 @@ impl App {
         self.overlay_open = overlay_open;
         self.game_up = overlay_open && crate::overlay_win::game_window().is_some();
         self.status =if self.running.is_some() { agent::read_status() } else { None };
+        match &self.status {
+            Some(s) => self.last_error = s.last_error.clone(),
+            // Nobody to answer "Check versions now".
+            None => self.check_asked = None,
+        }
+        if self.check_asked.as_ref().is_some_and(|(at, before)| at.elapsed() > CHECK_ASKED_FOR || *before != self.status.as_ref().and_then(|s| s.data_check.clone())) {
+            self.check_asked = None;
+        }
         // Only a release newer than this executable: an older program still running in the
         // background may report the very version this one is.
         if let Some(s) = &self.status
@@ -260,6 +299,8 @@ impl App {
     fn drain(&mut self) {
         while let Ok(done) = self.rx.try_recv() {
             let before = self.busy.take();
+            // What this window stopped (or started again) has ended.
+            let ended = matches!(done, Done::Started(_) | Done::Stopped(_) | Done::LoggedOut(_) | Done::Updated(_));
             match done {
                 Done::LinkStarted(attempt, started) => {
                     if attempt == self.link_attempt {
@@ -309,7 +350,7 @@ impl App {
                 }
                 Done::Session(Err(e)) => {
                     let server = agent::server_address();
-                    self.msg = Some((true, trf!("no contact with {server}: {e}", "sem contato com {server}: {e}")));
+                    self.msg = Some((true, trf!("No contact with {server}: {e}. Check the connection; Wikelink keeps trying.", "Sem contato com {server}: {e}. Confira a conexão; o Wikelink segue tentando.")));
                 }
                 Done::Started(Ok(_)) => self.msg = None,
                 Done::Started(Err(e)) => self.msg = Some((true, e)),
@@ -359,6 +400,10 @@ impl App {
                 Done::Updated(Err(e)) => self.update_step = UpdateStep::Failed(e),
             }
             self.poll();
+            // After the look above: the process gone by then went on this window's request.
+            if ended {
+                self.stopping = false;
+            }
         }
     }
 
@@ -453,6 +498,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.stopping = true;
         self.spawn(tr!("stopping…", "parando…"), || {
             // The overlay goes too: without the watcher it would wait for the game forever.
             let closed = agent::close_overlay().map_err(|e| format!("{e:#}"));
@@ -462,6 +508,7 @@ impl App {
     }
 
     fn restart(&mut self) {
+        self.stopping = true;
         self.spawn(tr!("restarting…", "reiniciando…"), || {
             if let Err(e) = agent::stop_background() {
                 return Done::Started(Err(format!("{e:#}")));
@@ -474,6 +521,7 @@ impl App {
     /// rename) with this executable: its overlay goes too, since an overlay restarts itself
     /// from the file it came from; the new watcher opens this one's at its start.
     fn restart_as_this_version(&mut self) {
+        self.stopping = true;
         self.spawn(tr!("restarting…", "reiniciando…"), || {
             if let Err(e) = agent::close_overlay() {
                 return Done::Started(Err(format!("{e:#}")));
@@ -489,6 +537,7 @@ impl App {
     /// stages coming back as `Done::UpdateProgress`, the end as `Done::Updated`.
     fn run_update(&mut self, version: String) {
         self.update_step = UpdateStep::Running;
+        self.stopping = true;
         let tx = self.tx.clone();
         self.spawn(&update::Stage::Downloading { done: 0, total: None }.text(), move || {
             let report = |stage: update::Stage| {
@@ -499,6 +548,7 @@ impl App {
     }
 
     fn logout(&mut self) {
+        self.stopping = true;
         self.spawn(tr!("signing out…", "saindo…"), || {
             // Before the session goes: an overlay left waiting would come up over the game
             // later without an account.
@@ -770,6 +820,9 @@ impl App {
             if let Some(i) = self.installs.iter().find(|i| i.channel == selected) {
                 ui.label(RichText::new(i.root.display().to_string()).color(MUTED).small());
             }
+            if !agent::counts_inventory(&selected) {
+                ui.label(RichText::new(agent::live_only_note(&selected)).color(WARN));
+            }
             if selected != current {
                 self.save_with(|c| c.channel = Some(selected.clone()));
                 if self.running.is_some() {
@@ -800,10 +853,15 @@ impl App {
                 .small(),
             );
             ui.horizontal(|ui| {
-                if ui.add_enabled(self.running.is_some() && self.busy.is_none(), egui::Button::new(tr!("Check versions now", "Verificar versões agora"))).clicked() {
-                    let _ = agent::request_data_check();
+                let summary = self.status.as_ref().and_then(|s| s.data_check.clone());
+                if ui.add_enabled(self.running.is_some() && self.busy.is_none() && self.check_asked.is_none(), egui::Button::new(tr!("Check versions now", "Verificar versões agora"))).clicked()
+                    && agent::request_data_check().is_ok()
+                {
+                    self.check_asked = Some((Instant::now(), summary.clone()));
                 }
-                if let Some(s) = self.status.as_ref().and_then(|s| s.data_check.clone()) {
+                if self.check_asked.is_some() {
+                    ui.label(RichText::new(tr!("checking…", "verificando…")).color(MUTED).small());
+                } else if let Some(s) = summary {
                     ui.label(RichText::new(s).color(MUTED).small());
                 }
             });
@@ -830,8 +888,8 @@ impl App {
                     if ui
                         .add_enabled(idle, egui::Button::new(tr!("Open overlay", "Abrir overlay")))
                         .on_hover_text(tr!(
-                            "Cards over the game: pinned, what is missing, what is here, records. Shows when the game opens",
-                            "Cartões por cima do jogo: fixados, o que falta, o que está aqui, registros. Aparece quando o jogo abrir"
+                            "Cards over the game: pinned items, missing, here, missions, activity. Shows when the game opens",
+                            "Cartões por cima do jogo: itens fixados, falta, aqui, missões, atividade. Aparece quando o jogo abrir"
                         ))
                         .clicked()
                     {
@@ -872,8 +930,9 @@ impl App {
         });
     }
 
-    fn activity(&mut self, ui: &mut egui::Ui) {
-        group(ui, tr!("Activity", "Atividade"), |ui| {
+    /// What the background process is doing, and the tail of its log.
+    fn status_panel(&mut self, ui: &mut egui::Ui) {
+        group(ui, tr!("Status", "Estado"), |ui| {
             match (&self.running, &self.status) {
                 (None, _) => {
                     ui.label(RichText::new(tr!("Wikelink is stopped. Nothing is read or sent.", "O Wikelink está parado. Nada é lido nem enviado.")).color(MUTED));
@@ -884,7 +943,13 @@ impl App {
                 (Some(_), Some(s)) => {
                     ui.horizontal_wrapped(|ui| {
                         if s.paused {
-                            ui.label(RichText::new(tr!("paused from the site", "pausado pelo site")).color(WARN));
+                            ui.label(RichText::new(tr!("Paused from the site: resume it in Data → Wikelink.", "Pausado pelo site: reative em Dados → Wikelink.")).color(WARN));
+                            // The page with the switch, on Wikelink's own site address.
+                            if let Some(page) = agent::site_page(agent::SitePage::DataWatcher)
+                                && ui.button(tr!("Open Data → Wikelink", "Abrir Dados → Wikelink")).on_hover_text(page.clone()).clicked()
+                            {
+                                let _ = open::that_detached(&page);
+                            }
                         } else if let Some(e) = &s.last_error {
                             ui.label(RichText::new(e).color(BAD));
                         } else if s.last_ok.is_some() {
@@ -907,12 +972,12 @@ impl App {
             egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(170.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    let text = if self.log_tail.trim().is_empty() { tr!("(no records yet)", "(sem registros ainda)").to_string() } else { self.log_tail.clone() };
+                    let text = if self.log_tail.trim().is_empty() { tr!("(no log lines yet)", "(log vazio ainda)").to_string() } else { self.log_tail.clone() };
                     ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(0xb8, 0xc2, 0xcf))).wrap());
                 });
             });
             ui.horizontal(|ui| {
-                if ui.button(tr!("Open the full log", "Abrir o registro completo")).clicked() {
+                if ui.button(tr!("Open Wikelink's log", "Abrir o log do Wikelink")).clicked() {
                     let _ = open::that_detached(agent::log_path());
                 }
                 ui.label(RichText::new(agent::log_path().display().to_string()).color(MUTED).small());
@@ -972,7 +1037,7 @@ impl eframe::App for App {
                     self.game(ui);
                     self.options(ui);
                     self.overlay(ui);
-                    self.activity(ui);
+                    self.status_panel(ui);
                 }
                 ui.add_space(4.0);
                 self.language(ui);

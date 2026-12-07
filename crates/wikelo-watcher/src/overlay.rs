@@ -1,6 +1,6 @@
 //! The in-game overlay (`wikelink overlay`), after the idea of Discord's game
 //! overlay: one transparent, always-on-top window over the whole monitor the game is on,
-//! with the Wikelist cards drawn inside it ("Fixados", "Falta", "Aqui", "Registros",
+//! with the Wikelist cards drawn inside it ("Itens fixados", "Contratos fixados", "Aqui", "Atividade",
 //! "Missões", and "Blueprints", drawn only while open and shown or hidden by its button in the
 //! bar: how many of the channel's blueprints the account has, a search field and a filter of
 //! its own (Todas / Adquiridas / Não adquiridas), and every blueprint of the index by name,
@@ -10,19 +10,20 @@
 //! against what one craft needs and a quality control, and what the crafted item gets,
 //! computed here with `wikelo_core::craft`; "Onde conseguir" shows the missions that give it
 //! (no percentage: every blueprint of a pool has the same odds and none is given twice; only
-//! a reward that does not always give one says so), "não disponível" one nothing gives; a
+//! a reward that does not always give one says so), "sem origem" one nothing gives; a
 //! mission opens its pools, from `GET .../overlay/mission/{contract}/blueprints`, each with
 //! how many of its blueprints the account has and the blueprints themselves, each opening its
 //! craft. The card's screens form a stack: "Voltar" always returns to the previous one.
 //! Nothing about blueprints is pinned).
 //!
 //! Closed (the normal state while playing) the window ignores the mouse and never takes the
-//! focus: only the cards the player pinned ("fixar na tela") are drawn, at their places and
+//! focus: only the cards the player keeps on screen ("mostrar no jogo") are drawn, at their places and
 //! with the chosen opacity and text size, plus short toasts: the alerts (each new notice and
 //! a change of location, a few seconds each, while "Alertas" is on in the widgets menu), a
 //! reward waiting to be chosen, and the overlay's own warnings.
 //! Shift+Tab opens it: a dark scrim over the screen, every card (dragged by its header,
-//! resized by its lower-right corner, hidden by the ✕ of its header), the reward choices
+//! resized by its lower-right corner, hidden by the ✕ of its header, its page of the site
+//! opened in the browser by the arrow next to it, which also closes the overlay), the reward choices
 //! waiting, a bar with the channel, the location, the opacity, the text size (the bar and the
 //! cards' headers grow with it too), the blueprints card's button, the widgets menu (a switch
 //! per card but the blueprints one, for the search and for the alerts; "mostrar todos" /
@@ -42,16 +43,19 @@
 //! ETag at most every [`INDEX_REVALIDATE`]; an older server without it is searched per query.
 //! The results unfold under the strip (above it when there is more room there), over the
 //! cards, as tall as they are up to the edge of the screen; an empty field shows nothing.
-//! Every item row then has - and + (Shift held as the button goes down: 10) and folds out
+//! Every item row then has - and + (Shift held as the button goes down: 10; on the total,
+//! where the server puts an addition at the home, except in the "Aqui" card, where they act
+//! at the place the player is at) and folds out
 //! where the item is kept, one place per line, each with "move": a small picker (how many,
-//! all at first; a filter field with the keyboard over the channel's locations from
+//! none at first; a filter field over the channel's locations from
 //! `GET .../dataset`; under it where the player is and the home, the places already holding
 //! it, and the locations matching the filter, like the site's picker: not the ones the game
 //! hides from its star map or never named, unless the player is there, keeps the home there or
 //! has something there, see `model::offered`) that moves it between places, or sets
 //! the place of what has none (`POST /api/inventory/{item}/move`, one per quality, see
 //! `Local::Move`). Pinned items and missions can be unpinned from their rows, and under a
-//! pinned item each item that converts into it can be pinned to show while closed. A change
+//! pinned item each item that converts into it can be set to show while closed ("no jogo").
+//! A move, a pin and a reward choice say so in a toast once accepted. A change
 //! shows at once and settles with the next read (see `overlay_sync`: the clicks on one item
 //! go out as one write, an unpinned row or an answered choice stays in place, marked, until
 //! then); a write the server refuses puts it back and says so in a toast, one without an
@@ -97,7 +101,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::agent::{self, ApiRequest, Client, OverlayWidget};
+use crate::agent::{self, ApiRequest, Client, OverlayWidget, SitePage};
 use crate::hotkey::{self, HotkeyEvent, Hotkeys};
 use crate::overlay_game::{self, Life};
 use crate::overlay_log;
@@ -123,7 +127,7 @@ const TOAST_WIDTH: f32 = 280.0;
 const TOAST_EDGE: f32 = 24.0;
 const TOAST_BOTTOM: f32 = 120.0;
 const TOAST_GAP: f32 = 8.0;
-/// Notices listed in the "Registros" card.
+/// Notices listed in the "Atividade" card.
 const NOTICES_SHOWN: usize = 5;
 /// How often watcher.json is looked at for another endpoint (a sign-in or out, another
 /// account, server or channel).
@@ -599,14 +603,39 @@ fn too_many_requests() -> &'static str {
     tr!("too many requests; wait a moment", "consultas demais; espere um pouco")
 }
 
-/// No answer from the server at all.
+/// No answer from the server at all (the reads go on, see `sync::next_delay`).
 fn no_contact() -> &'static str {
-    tr!("can't reach the server", "sem contato com o servidor")
+    tr!("can't reach the server; retrying", "sem contato com o servidor; tentando de novo")
 }
 
 /// Signed out (a 401, or no token): where to sign in.
 fn sign_in_hint() -> &'static str {
-    tr!("Sign in through Wikelink", "Entre pelo Wikelink")
+    tr!("Not signed in: open Wikelink and click Sign in.", "Sem conta: abra o Wikelink e clique em Entrar.")
+}
+
+/// The server answered 404 for the overlay route: it is older than the overlay.
+fn no_overlay_route() -> &'static str {
+    tr!("the server has no overlay yet", "o servidor ainda não tem o overlay")
+}
+
+/// Where the player is not known: how the overlay learns it.
+fn location_unknown() -> &'static str {
+    tr!("Location unknown: open a station inventory in the game.", "Local desconhecido: abra o inventário de um local no jogo.")
+}
+
+/// Hover text of whether a blueprint is acquired: where that is marked.
+fn bp_mark_hint() -> &'static str {
+    tr!("mark it on the site, in Blueprints", "marque no site, em Blueprints")
+}
+
+/// The page of the site a card's "open on the site" leads to.
+fn card_page(w: Widget) -> SitePage {
+    match w {
+        Widget::Fixados | Widget::Falta | Widget::Missoes => SitePage::List,
+        Widget::Aqui => SitePage::Inventory,
+        Widget::Registros => SitePage::DataActivity,
+        Widget::Blueprints => SitePage::Blueprints,
+    }
 }
 /// Longest ETag kept (anything longer is not sent back).
 const MAX_ETAG: usize = 256;
@@ -666,7 +695,8 @@ struct WriteRequest {
     unpin: bool,
 }
 
-/// The requests of one write, in order: one for every change, except a move between places,
+/// The requests of one write, in order: one for every change (a - / + at a place names it in
+/// the query, as the site does), except a move between places,
 /// which takes one `POST /api/inventory/{item}/move` per quality it moves (the route moves
 /// one stack; the quality stays).
 fn write_requests(channel: &str, edit: &Local) -> Vec<WriteRequest> {
@@ -674,6 +704,13 @@ fn write_requests(channel: &str, edit: &Local) -> Vec<WriteRequest> {
     let req = |verb: Verb, path: String, body: Option<serde_json::Value>, what: &'static str, unpin: bool| WriteRequest { verb, path, body, what, unpin };
     let one = match edit {
         Local::Adjust { item_id, delta } => req(Verb::Patch, format!("/api/inventory/{}", model::path_segment(item_id)), Some(serde_json::json!({ "delta": delta })), tr!("adjust the quantity", "ajustar a quantidade"), false),
+        Local::AdjustAt { item_id, location, delta } => req(
+            Verb::Patch,
+            format!("/api/inventory/{}?location={}", model::path_segment(item_id), model::path_segment(location)),
+            Some(serde_json::json!({ "delta": delta })),
+            tr!("adjust the quantity", "ajustar a quantidade"),
+            false,
+        ),
         Local::PinItem { item_id, .. } => req(Verb::Put, format!("/api/channels/{ch}/item-pins/{}", model::path_segment(item_id)), Some(serde_json::json!({})), tr!("pin the item", "fixar o item"), false),
         Local::UnpinItem { item_id } => req(Verb::Delete, format!("/api/channels/{ch}/item-pins/{}", model::path_segment(item_id)), None, tr!("unpin the item", "desafixar o item"), true),
         Local::PinMission { mission_id, .. } => req(Verb::Put, format!("/api/channels/{ch}/mission-pins/{}", model::path_segment(mission_id)), None, tr!("pin the mission", "fixar a missão"), false),
@@ -984,8 +1021,11 @@ struct Overlay {
     search: Search,
     /// The filter chip chosen under the search field ("Tudo" until another is; never saved).
     search_filter: Filter,
-    /// Give the search field the keyboard before the strip is drawn (Ctrl+F).
+    /// Give the search field the keyboard before the strip is drawn (Ctrl+F, a notice's
+    /// "ajustar").
     focus_search: bool,
+    /// The site's address may be opened in the browser: the cards offer their page of it.
+    site_ok: bool,
     /// What the player owns: the quantities and places of the search's item rows, and the
     /// stacks a move between places goes by.
     inventory: InventoryFetch,
@@ -993,7 +1033,7 @@ struct Overlay {
     locations: LocationsFetch,
     /// The move picker open, if any.
     mover: Option<Mover>,
-    /// Give the move picker's filter field the keyboard before the picker is drawn (it has
+    /// Give the move picker's quantity field the keyboard before the picker is drawn (it has
     /// just opened).
     focus_mover: bool,
     /// The channel's search index and its ETag.
@@ -1019,6 +1059,8 @@ struct Overlay {
     bp_query: String,
     bp_filter: model::BpFilter,
     bp_narrow: model::BpNarrow,
+    /// "Contratos fixados" shows the items already in hand too (for the session).
+    show_done: bool,
     bp_kinds: Vec<String>,
     bp_stack: ScreenStack,
     details: DetailFetch,
@@ -1079,6 +1121,13 @@ struct Mover {
 enum Action {
     /// A change sent to the server and shown at once.
     Change(Local),
+    /// A change that also says so in a toast once it is accepted: the toast's title and text.
+    Confirm(Local, &'static str, String),
+    /// A card's "open on the site": that page opens in the browser and the overlay closes.
+    OpenSite(SitePage),
+    /// "ajustar" of a notice without a quantity: the search looks for this text and takes the
+    /// keyboard.
+    SearchFor(String),
     /// Fold / unfold the places of a row.
     Toggle(String),
     SearchText(String),
@@ -1097,6 +1146,8 @@ enum Action {
     BpFilter(model::BpFilter),
     BpKind(Option<String>),
     BpObtainable(bool),
+    /// Show or fold the items already in hand on "Contratos fixados".
+    ShowDone(bool),
     /// A click on a blueprint's name (its craft), on its "Onde conseguir" or on a mission of
     /// it: that screen opens over the one shown in the blueprints card.
     BpGo(BpScreen),
@@ -1141,6 +1192,8 @@ struct BarOut {
     menu_toggle: bool,
     /// Where the "Widgets" button is.
     menu_button: Option<egui::Rect>,
+    /// "Abrir o Wikelink" of the signed-out line was clicked.
+    open_wikelink: bool,
 }
 
 /// What happened in the search strip this frame.
@@ -1187,14 +1240,16 @@ struct Row<'a> {
     goal: Option<(f64, f64)>,
     /// Where it is kept, unfolded on a click while open, and the key that remembers it.
     places: Option<(String, Vec<model::PlaceText>)>,
-    /// A pinned item: × unpins it while open.
+    /// A pinned item: "desafixar" unpins it while open.
     unpin: bool,
     indent: bool,
+    /// The - / + act at this place (its id and its name) instead of on the total.
+    at: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> Row<'a> {
     fn new(item_id: &'a str, name: &'a str, qty: String) -> Self {
-        Self { item_id, name, name_hover: None, qty, qty_color: TEXT, qty_hover: None, qty_note: None, goal: None, places: None, unpin: false, indent: false }
+        Self { item_id, name, name_hover: None, qty, qty_color: TEXT, qty_hover: None, qty_note: None, goal: None, places: None, unpin: false, indent: false, at: None }
     }
 }
 
@@ -1254,6 +1309,7 @@ impl Overlay {
             search: Search::default(),
             search_filter: Filter::Tudo,
             focus_search: false,
+            site_ok: agent::site_page(SitePage::Home).is_some(),
             inventory: InventoryFetch::default(),
             locations: LocationsFetch::default(),
             mover: None,
@@ -1269,6 +1325,7 @@ impl Overlay {
             bp_query: String::new(),
             bp_filter: model::BpFilter::All,
             bp_narrow: model::BpNarrow::default(),
+            show_done: false,
             bp_kinds: Vec::new(),
             bp_stack: ScreenStack::new(),
             details: DetailFetch::default(),
@@ -2092,8 +2149,43 @@ impl Overlay {
         }
     }
 
+    /// Queue `change` (see `sync::Engine`): only for the endpoint on screen, and with ids the
+    /// server can be sent whole. `true` when it was taken; a queue that is full says so in a
+    /// toast.
+    fn change(&mut self, change: Local, now: Instant) -> bool {
+        if !self.writable() || !model::change_usable(&change) {
+            return false;
+        }
+        let taken = self.engine.click(change, now);
+        if !taken {
+            self.toasts.warn(write_failed(), tr!("too many changes on their way; wait a moment", "alterações demais a caminho; espere um pouco"), now);
+        }
+        taken
+    }
+
+    /// Open `page` of the site in the browser and close the overlay (the game gets the focus
+    /// back; the browser is one Alt+Tab away, as the toast says).
+    fn open_site(&mut self, ctx: &egui::Context, page: SitePage, now: Instant) {
+        let Some(url) = agent::site_page(page) else { return };
+        match open::that_detached(&url) {
+            Ok(()) => {
+                self.set_open(ctx, false);
+                self.toasts.info(tr!("Opened in the browser", "Aberto no navegador"), tr!("Alt+Tab to see it", "Alt+Tab para ver"), now);
+            }
+            Err(e) => self.toasts.warn("Overlay", &trf!("could not open the browser ({e})", "não deu para abrir o navegador ({e})"), now),
+        }
+    }
+
+    /// Open the settings window (where the sign-in is) and close the overlay, which covers it.
+    fn open_wikelink(&mut self, ctx: &egui::Context, now: Instant) {
+        match agent::open_settings_window() {
+            Ok(()) => self.set_open(ctx, false),
+            Err(e) => self.toasts.warn("Overlay", &trf!("could not open Wikelink: {e:#}", "não deu para abrir o Wikelink: {e:#}"), now),
+        }
+    }
+
     /// Queue the changes made this frame and draw them at once (see `sync::Engine`).
-    fn apply(&mut self, actions: Vec<Action>, now: Instant) {
+    fn apply(&mut self, ctx: &egui::Context, actions: Vec<Action>, now: Instant) {
         if actions.is_empty() {
             return;
         }
@@ -2136,6 +2228,7 @@ impl Overlay {
                 Action::BpFilter(filter) => self.bp_filter = filter,
                 Action::BpKind(kind) => self.bp_narrow.kind = model::kept_kind(kind, &self.bp_kinds),
                 Action::BpObtainable(on) => self.bp_narrow.obtainable_only = on,
+                Action::ShowDone(on) => self.show_done = on,
                 // A screen opens over the one shown. Opening a blueprint's screen from
                 // anything but a screen of that same blueprint asks for its detail, and opening
                 // a mission's screen for its blueprints (again, with the ETag, when read before).
@@ -2157,11 +2250,27 @@ impl Overlay {
                         self.mark_finished();
                     }
                 }
-                // Only for the endpoint on screen, and with ids the server can be sent whole.
                 Action::Change(change) => {
-                    if self.writable() && model::change_usable(&change) && !self.engine.click(change, now) {
-                        self.toasts.warn(write_failed(), tr!("too many changes on their way; wait a moment", "alterações demais a caminho; espere um pouco"), now);
+                    self.change(change, now);
+                }
+                // Said once taken; a write the server refuses later still says "Não salvo".
+                Action::Confirm(change, title, body) => {
+                    if self.change(change, now) {
+                        self.toasts.info(title, &body, now);
                     }
+                }
+                Action::OpenSite(page) => self.open_site(ctx, page, now),
+                // The search is switched on if it was off; the field gets the keyboard on the
+                // next frame, before the strip is drawn.
+                Action::SearchFor(text) => {
+                    if self.shown.set(Part::Search, true) {
+                        self.mark_finished();
+                    }
+                    self.search.text = widgets::cut_search_text(text);
+                    self.search.edited(now);
+                    self.search_filter = Filter::Tudo;
+                    self.focus_search = true;
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2349,9 +2458,10 @@ impl Overlay {
         out
     }
 
-    /// The card's title; while open also the drag handle, the "fixar na tela" box (not on the
+    /// The card's title; while open also the drag handle, the "mostrar no jogo" box (not on the
     /// blueprints card, which is never drawn closed) and, at the top right corner, the ✕ that
-    /// hides the card. Everything in it grows with the text size, like the body.
+    /// hides the card with, left of it, the arrow that opens the card's page of the site.
+    /// Everything in it grows with the text size, like the body.
     fn card_header(&self, ui: &mut egui::Ui, w: Widget, pinned: bool, out: &mut CardOut) {
         let s = self.text_scale;
         let note = if w == Widget::Aqui { self.view.as_ref().and_then(model::current_place) } else { None };
@@ -2379,14 +2489,17 @@ impl Overlay {
             spacing.icon_spacing *= s;
             card_title(ui, w.title(), note.as_deref(), s);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if close_button(ui, 14.0 * s).on_hover_text(tr!("Close this card", "Fechar este cartão")).clicked() {
+                if close_button(ui, 14.0 * s).on_hover_text(tr!("Hide this card (Widgets brings it back)", "Ocultar este cartão (volta em Widgets)")).clicked() {
                     out.close = true;
+                }
+                if self.site_ok && site_button(ui, 14.0 * s).on_hover_text(open_on_site_hint()).clicked() {
+                    out.actions.push(Action::OpenSite(card_page(w)));
                 }
                 if w == Widget::Blueprints {
                     return;
                 }
                 let mut on = pinned;
-                if ui.checkbox(&mut on, RichText::new(tr!("pin to screen", "fixar na tela")).color(MUTED).size(SMALL * s)).on_hover_text(tr!("Stays on screen with the overlay closed", "Continua na tela com o overlay fechado")).changed() {
+                if ui.checkbox(&mut on, RichText::new(tr!("show in game", "mostrar no jogo")).color(MUTED).size(SMALL * s)).on_hover_text(tr!("Stays on screen with the overlay closed", "Continua na tela com o overlay fechado")).changed() {
                     out.pin = Some(on);
                 }
             });
@@ -2398,19 +2511,20 @@ impl Overlay {
     fn card_body(&self, ui: &mut egui::Ui, w: Widget, here: &[model::HereRow], actions: &mut Vec<Action>) {
         let s = self.text_scale;
         let Some(d) = &self.view else {
-            empty(ui, if self.conn == Conn::Loading { tr!("loading…", "carregando…") } else { tr!("no data", "sem dados") }, s);
+            // Without data: the same line as the bar's status (why there is none).
+            empty_wrapped(ui, self.conn_line().unwrap_or(tr!("loading…", "carregando…")), s);
             return;
         };
         match w {
-            Widget::Fixados if d.tracked.is_empty() => empty(ui, tr!("No pinned items.", "Nenhum item fixado."), s),
+            Widget::Fixados if d.tracked.is_empty() => empty_wrapped(ui, tr!("No pinned items. Pin one from the search (Ctrl+F).", "Nenhum item fixado. Fixe um pela busca (Ctrl+F)."), s),
             Widget::Fixados => self.fixados(ui, d, actions),
-            Widget::Falta if d.missing.is_empty() => empty(ui, tr!("Nothing missing for the pinned contracts.", "Nada faltando nos contratos fixados."), s),
+            Widget::Falta if d.missing.is_empty() => empty_wrapped(ui, tr!("No pinned contract. Pin contracts on the site, in Contracts.", "Nenhum contrato fixado. Fixe contratos no site, em Contratos."), s),
             Widget::Falta => self.falta(ui, d, actions),
-            Widget::Aqui if here.is_empty() => empty(ui, if model::current_place(d).is_some() { tr!("Nothing pinned is stored here.", "Nada fixado guardado aqui.") } else { tr!("Current location unknown.", "Local atual desconhecido.") }, s),
-            Widget::Aqui => self.aqui(ui, here, actions),
-            Widget::Registros if d.notices.is_empty() && d.pending <= 0.0 => empty(ui, tr!("No records.", "Sem registros."), s),
-            Widget::Registros => self.registros(ui, d),
-            Widget::Missoes if d.missions.is_empty() => empty(ui, tr!("No pinned missions.", "Nenhuma missão fixada."), s),
+            Widget::Aqui if here.is_empty() => empty_wrapped(ui, if model::current_place(d).is_some() { tr!("Nothing pinned is stored here.", "Nada fixado guardado aqui.") } else { location_unknown() }, s),
+            Widget::Aqui => self.aqui(ui, d, here, actions),
+            Widget::Registros if d.notices.is_empty() && d.pending <= 0.0 => empty(ui, tr!("No activity.", "Sem atividade."), s),
+            Widget::Registros => self.registros(ui, d, actions),
+            Widget::Missoes if d.missions.is_empty() => empty_wrapped(ui, tr!("No pinned missions. Pin one from the search (Ctrl+F).", "Nenhuma missão fixada. Fixe uma pela busca (Ctrl+F)."), s),
             Widget::Missoes => self.missoes(ui, d, actions),
             Widget::Blueprints => self.blueprints(ui, d, actions),
         }
@@ -2453,7 +2567,7 @@ impl Overlay {
 
     /// The top of a blueprint's screen, in place of the list's: "Voltar", the blueprint's
     /// name, then whether the account has it and what it makes. The craft screen adds "Onde
-    /// conseguir" (or "não disponível") and, under that line, what the server says of the
+    /// conseguir" (or "sem origem") and, under that line, what the server says of the
     /// crafted item (type, size, grade, class, manufacturer); the "Onde conseguir" screen says
     /// so as its title, with the one rule of the pools under it.
     fn bp_screen_top(&self, ui: &mut egui::Ui, b: &model::IndexBlueprint, panel: BpPanel, actions: &mut Vec<Action>) {
@@ -2463,7 +2577,7 @@ impl Overlay {
         let keys: Option<HashSet<&str>> = acquired.map(|l| l.iter().map(String::as_str).collect());
         let have = model::blueprint_have(b, keys.as_ref());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong());
+            ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong()).on_hover_text(bp_mark_hint());
             if !b.kind.is_empty() {
                 ui.label(RichText::new(&b.kind).color(MUTED).size(SMALL * s));
             }
@@ -2505,7 +2619,7 @@ impl Overlay {
     }
 
     /// "Onde conseguir" for a blueprint that can be obtained and is not a default one (a
-    /// click shows its missions' screen), "não disponível" for one nothing gives, nothing for
+    /// click shows its missions' screen), "sem origem" for one nothing gives, nothing for
     /// a default one or a key the detail route does not take.
     fn bp_where_cell(&self, ui: &mut egui::Ui, b: &model::IndexBlueprint, actions: &mut Vec<Action>) {
         let s = self.text_scale;
@@ -2606,6 +2720,18 @@ impl Overlay {
         }
     }
 
+    /// Where the `-` / `+` of a row act: at the place given (the "Aqui" card), else on the
+    /// total, an addition going to the home (named here for the hover text).
+    fn adjust_where<'a>(&self, at: Option<(&'a str, &'a str)>) -> AdjustWhere<'a> {
+        match at {
+            Some((id, name)) => AdjustWhere::Here(id, name),
+            None => {
+                let home = self.view.as_ref().and_then(|d| d.home.as_deref().filter(|id| !id.trim().is_empty()).map(|id| model::location_name(id, &d.location_names)));
+                AdjustWhere::Total(home.unwrap_or_else(|| tr!("No location", "Sem local").to_string()))
+            }
+        }
+    }
+
     /// Why the "mover" of an item's places is disabled, if it is: a move of it is on its way
     /// (until a read settles it), no change can be made now, or the inventory (whose stacks a
     /// move goes by) has not answered yet.
@@ -2680,12 +2806,13 @@ impl Overlay {
         }
     }
 
-    /// Open, the move picker of one place line, under its button: the item and the place it
-    /// moves from; how many (- and +, Shift held: 10; "all"; all of the line at first); the
-    /// filter field (it has the keyboard from the moment the picker opens); under it the places
-    /// to move to, one button each: where the player is and the home, the places already
-    /// holding the item, and, for a text typed in the filter, the channel's locations.
-    /// A click moves at once (one change, see `Local::Move`). Mouse only, but for the filter.
+    /// Open, the move picker of one place line, under its button: the place it moves from and
+    /// the item; how many (a field that has the keyboard from the moment the picker opens;
+    /// `-` and `+`, Shift held: 10; "all"; none at first, and no target can be clicked until there
+    /// is one); the filter field; under it the places to move to, one button each: where the
+    /// player is and the home, the places already holding the item, and, for a text typed in
+    /// the filter, the channel's locations. A click moves at once (one change, see
+    /// `Local::Move`) and a toast says what moved where.
     /// Returns its rect (a press elsewhere closes it).
     fn mover_popup(&self, ctx: &egui::Context, actions: &mut Vec<Action>) -> Option<egui::Rect> {
         let m = self.mover.as_ref()?;
@@ -2706,8 +2833,8 @@ impl Overlay {
             scale_text(ui, s);
             card_frame(true).show(ui, |ui| {
                 ui.set_width(MOVER_WIDTH * s);
-                let from = trf!("{} · from {}", "{} · de {}", m.name, m.from_name);
-                ui.horizontal(|ui| card_title(ui, tr!("Move", "Mover"), Some(from.as_str()), s));
+                let from = trf!("Move from {}", "Mover de {}", m.from_name);
+                ui.horizontal(|ui| card_title(ui, &from, Some(m.name.as_str()), s));
                 ui.horizontal(|ui| {
                     let minus = ui.push_id("minus", |ui| small_button(ui, m.qty > 0, "-", s)).inner.on_hover_text("-1 (Shift: -10)");
                     if let Some(step) = press_step(ui, &minus) {
@@ -2717,7 +2844,7 @@ impl Overlay {
                     // zero) and keeps only the digits typed, cut to what the line holds.
                     let mut typed = if m.qty > 0 { m.qty.to_string() } else { String::new() };
                     let field = egui::TextEdit::singleline(&mut typed).id(mover_qty_id()).text_color(TEXT_BRIGHT).hint_text(RichText::new("0").color(FIELD_HINT)).desired_width(MOVER_QTY_WIDTH * s).horizontal_align(egui::Align::Center);
-                    if ui.add(field).changed() {
+                    if ui.add(field).on_hover_text(tr!("Amount to move", "Quantidade a mover")).changed() {
                         let digits: String = typed.chars().filter(char::is_ascii_digit).take(12).collect();
                         actions.push(Action::MoverQty(digits.parse().unwrap_or(0)));
                     }
@@ -2735,7 +2862,7 @@ impl Overlay {
                 // (`mover_filter_id`): the list changing length under it, or the locations
                 // arriving, never moves the keyboard focus away from it.
                 let mut filter = m.filter.clone();
-                let field = egui::TextEdit::singleline(&mut filter).id(mover_filter_id()).hint_text(RichText::new(tr!("other location…", "outro local…")).color(FIELD_HINT)).desired_width(f32::INFINITY);
+                let field = egui::TextEdit::singleline(&mut filter).id(mover_filter_id()).hint_text(RichText::new(tr!("Other location…", "Outro local…")).color(FIELD_HINT)).desired_width(f32::INFINITY);
                 if ui.add(field).changed() {
                     actions.push(Action::MoverFilter(filter));
                 }
@@ -2744,7 +2871,7 @@ impl Overlay {
                     ui.push_id(("target", n), |ui| {
                         let note = match t.kind {
                             model::TargetKind::Here => tr!(" · here", " · aqui"),
-                            model::TargetKind::Home => tr!(" · home", " · casa"),
+                            model::TargetKind::Home => tr!(" · home location", " · local inicial"),
                             model::TargetKind::Holding => tr!(" · has it", " · já tem"),
                             model::TargetKind::Found => "",
                         };
@@ -2752,7 +2879,10 @@ impl Overlay {
                         let r = disabled_why(ui.add_enabled(off.is_none(), b), off);
                         if activated(ui, &r) {
                             let parts = model::split_move(&stacks, &m.from, m.qty);
-                            actions.push(Action::Change(Local::Move { item_id: m.item_id.clone(), from: m.from.clone(), to: t.id.clone(), parts }));
+                            let change = Local::Move { item_id: m.item_id.clone(), from: m.from.clone(), to: t.id.clone(), parts };
+                            let (name, n, a, b) = (&m.name, model::qty(change.moved()), &m.from_name, &t.name);
+                            let said = trf!("{name}: {n} from {a} to {b}", "{name}: {n} de {a} para {b}");
+                            actions.push(Action::Confirm(change, tr!("Moved", "Movido"), said));
                             actions.push(Action::CloseMover);
                         }
                     });
@@ -2772,8 +2902,8 @@ impl Overlay {
         Some(shown.response.rect)
     }
 
-    /// One item row: open, a fold for where it is kept, the name, the number, - + (and × for
-    /// a pinned item); a progress bar under it when it has a goal, open or closed. A row
+    /// One item row: open, a fold for where it is kept, the name, the number, - + (and
+    /// "desafixar" for a pinned item); a progress bar under it when it has a goal, open or closed. A row
     /// whose id cannot be sent whole is read-only; one being unpinned stays, struck through
     /// and disabled; a number whose write got no answer is marked until the next read. The
     /// caller keys the row by its server id (`ui.push_id`).
@@ -2792,13 +2922,13 @@ impl Overlay {
                 if self.open && usable {
                     if row.unpin {
                         let on = self.can_change() && !self.engine.pin_busy(row.item_id);
-                        let r = ui.push_id("unpin", |ui| small_button(ui, on, "×", s)).inner.on_hover_text(tr!("unpin", "desafixar"));
+                        let r = ui.push_id("unpin", |ui| pin_button(ui, on, true, s)).inner;
                         let r = disabled_why(r, (!on).then_some(if leaving { leaving_hint() } else { busy_hint() }));
                         if activated(ui, &r) {
                             actions.push(Action::Change(Local::UnpinItem { item_id: row.item_id.to_string() }));
                         }
                     }
-                    adjust_buttons(ui, row.item_id, self.adjust_off(row.item_id, leaving), s, actions);
+                    adjust_buttons(ui, row.item_id, self.adjust_where(row.at), self.adjust_off(row.item_id, leaving), s, actions);
                 }
                 // Right to left: the note goes first so it is drawn after the number.
                 if let Some((note, hover)) = &row.qty_note {
@@ -2835,7 +2965,8 @@ impl Overlay {
         }
     }
 
-    /// Pinned items with have / target and what converts into them.
+    /// Pinned items with have / target and what converts into them, each with "no jogo" (lit
+    /// when it also shows with the overlay closed).
     fn fixados(&self, ui: &mut egui::Ui, d: &OverlayData, actions: &mut Vec<Action>) {
         let s = self.text_scale;
         let at = d.at_location.as_deref();
@@ -2849,8 +2980,8 @@ impl Overlay {
                 row.places = Some((format!("fixados:{}", t.item_id), model::places(&t.places, &d.location_names, at)));
                 row.unpin = true;
                 self.item_row(ui, row, actions);
-                // What converts into it: every one while open, each with its pin; closed,
-                // only the pinned ones.
+                // What converts into it: every one while open, each with its "no jogo"; closed,
+                // only the ones it is lit for.
                 let source_keys = model::occurrences(t.sources.iter().map(|src| src.item_id.as_str()));
                 for (src, sn) in t.sources.iter().zip(source_keys) {
                     let pinned = self.source_pins.contains(&(t.item_id.clone(), src.item_id.clone()));
@@ -2863,7 +2994,8 @@ impl Overlay {
                             if self.open
                                 && model::id_usable(&t.item_id)
                                 && model::id_usable(&src.item_id)
-                                && pin_button(ui, true, pinned, s)
+                                && ui
+                                    .add(egui::Button::new(RichText::new(tr!("in game", "no jogo")).size(SMALL * s)).selected(pinned))
                                     .on_hover_text(if pinned { tr!("don't show with the overlay closed", "não mostrar com o overlay fechado") } else { tr!("show with the overlay closed", "mostrar com o overlay fechado") })
                                     .clicked()
                             {
@@ -2877,24 +3009,46 @@ impl Overlay {
         }
     }
 
-    /// What is missing for the pinned contracts; open, where each item is kept.
+    /// What the pinned contracts ask for, as the contract's page of the site lists it: what is
+    /// still missing, with the items already in hand folded under one line that shows or hides
+    /// them; everything when nothing is missing any more (the items are then to be gathered for
+    /// the delivery). Open, where each item is kept.
     fn falta(&self, ui: &mut egui::Ui, d: &OverlayData, actions: &mut Vec<Action>) {
+        let s = self.text_scale;
         let at = d.at_location.as_deref();
-        let keys = model::occurrences(d.missing.iter().map(|m| m.item_id.as_str()));
-        for (m, n) in d.missing.iter().zip(keys) {
+        let (rows, folded) = model::contract_rows(&d.missing, self.show_done);
+        let keys = model::occurrences(rows.iter().map(|m| m.item_id.as_str()));
+        for (m, n) in rows.into_iter().zip(keys) {
             ui.push_id(("falta", m.item_id.as_str(), n), |ui| {
-                let mut row = Row::new(&m.item_id, &m.name, format!("{} / {}", model::qty(m.have), model::qty(m.need)));
-                row.name_hover = Some(model::missing_hover(m));
+                // What is still missing, as the site's list says it; the hover has the rest.
+                let hover = model::missing_hover(m);
+                let mut row = Row::new(&m.item_id, &m.name, model::contract_item_text(m));
+                row.qty_color = if m.missing > 0.0 { WARN } else { OK };
+                row.qty_hover = Some(hover.as_str());
+                row.name_hover = Some(hover.clone());
                 row.goal = Some((m.have, m.need));
                 row.places = Some((format!("falta:{}", m.item_id), model::places(&m.places, &d.location_names, at)));
                 self.item_row(ui, row, actions);
             });
         }
+        if let Some(done) = folded {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("✓").color(OK).size(SMALL * s));
+                ui.label(RichText::new(model::in_hand_text(done)).color(MUTED).size(SMALL * s));
+                let label = if self.show_done { tr!("hide", "ocultar") } else { tr!("show", "mostrar") };
+                if ui.add(egui::Button::new(RichText::new(label).size(SMALL * s))).clicked() {
+                    actions.push(Action::ShowDone(!self.show_done));
+                }
+            });
+        }
     }
 
-    /// What is stored right here that pinned things need, and why.
-    fn aqui(&self, ui: &mut egui::Ui, here: &[model::HereRow], actions: &mut Vec<Action>) {
+    /// What is stored right here that pinned things need, and why. Its - and + act on what
+    /// is stored here (`Local::AdjustAt`), when the place's id can be sent whole.
+    fn aqui(&self, ui: &mut egui::Ui, d: &OverlayData, here: &[model::HereRow], actions: &mut Vec<Action>) {
         let s = self.text_scale;
+        let place = model::current_place(d).unwrap_or_default();
+        let at = d.at_location.as_deref().filter(|id| model::id_usable(id)).map(|id| (id, place.as_str()));
         let keys = model::occurrences(here.iter().map(|r| r.item_id.as_str()));
         for (r, n) in here.iter().zip(keys) {
             ui.push_id(("aqui", r.item_id.as_str(), n), |ui| {
@@ -2903,6 +3057,7 @@ impl Overlay {
                 row.qty_hover = Some(tr!("stored here", "guardado aqui"));
                 row.goal = r.goal;
                 row.unpin = r.tracked.is_some();
+                row.at = at;
                 self.item_row(ui, row, actions);
                 let detail = model::here_detail(r);
                 if !detail.is_empty() {
@@ -2930,7 +3085,7 @@ impl Overlay {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.open && model::id_usable(&m.mission_id) {
                             let on = self.can_change() && !self.engine.mission_busy(&m.mission_id);
-                            let r = ui.push_id("unpin", |ui| small_button(ui, on, "×", s)).inner.on_hover_text(tr!("unpin", "desafixar"));
+                            let r = ui.push_id("unpin", |ui| pin_button(ui, on, true, s)).inner;
                             let r = disabled_why(r, (!on).then_some(if leaving { leaving_hint() } else { busy_hint() }));
                             if activated(ui, &r) {
                                 actions.push(Action::Change(Local::UnpinMission { mission_id: m.mission_id.clone() }));
@@ -2961,12 +3116,12 @@ impl Overlay {
                         one_of_said = true;
                         ui.horizontal(|ui| {
                             ui.add_space(INDENT);
-                            empty(ui, tr!("one of these:", "uma destas:"), s);
+                            empty(ui, tr!("one of the options:", "uma das opções:"), s);
                         });
                     }
                     ui.push_id(("reward", r.item_id.as_str(), rn), |ui| {
                         let line = model::reward_line(r);
-                        let mut row = Row::new(&r.item_id, &line, trf!("have {}", "tem {}", model::qty(r.have)));
+                        let mut row = Row::new(&r.item_id, &line, trf!("acquired {}", "adquirido {}", model::qty(r.have)));
                         row.qty_color = MUTED;
                         row.qty_hover = Some(how_many_hint());
                         row.indent = true;
@@ -3069,7 +3224,7 @@ impl Overlay {
             // A cell of its own width, so the names line up whatever the word.
             let (cell, _) = ui.allocate_exact_size(egui::vec2(BP_STATE_WIDTH * s, row_h), egui::Sense::hover());
             ui.scope_builder(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong());
+                ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong()).on_hover_text(bp_mark_hint());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.bp_where_cell(ui, b, actions);
@@ -3110,7 +3265,7 @@ impl Overlay {
     }
 
     /// The craft of the open blueprint `key`: its time, "Informar manualmente", per slot its
-    /// name, the material in use (`have / need`, short ones drawn like the rows of "Falta"), a
+    /// name, the material in use (`have / need`, short ones drawn like the rows of "Contratos fixados"), a
     /// selector when the slot takes several, and a quality control (a slider over the
     /// material's tiers showing the chosen tier's quality, its single tier as text, or a
     /// number field when it has none or by hand); then what the crafted item gets, computed
@@ -3126,7 +3281,7 @@ impl Overlay {
             };
             let mut next = state.clone();
             if let Some(t) = model::craft_time(d.craft_time_sec) {
-                ui.label(RichText::new(trf!("craft time {t}", "tempo de fabricação {t}")).color(MUTED).size(SMALL * s));
+                ui.label(RichText::new(trf!("craft time {t}", "tempo de craft {t}")).color(MUTED).size(SMALL * s));
             }
             // The switch only when some slot has tiers to switch from.
             if d.slots.iter().any(|slot| slot.options.iter().any(|o| !o.tiers.bands.is_empty())) {
@@ -3287,7 +3442,7 @@ impl Overlay {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             let (cell, _) = ui.allocate_exact_size(egui::vec2(BP_STATE_WIDTH * s, row_h), egui::Sense::hover());
             ui.scope_builder(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong());
+                ui.label(RichText::new(have.text()).color(if have.had() { OK } else { MUTED }).size(SMALL * s).strong()).on_hover_text(bp_mark_hint());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !b.kind.is_empty() {
@@ -3313,9 +3468,10 @@ impl Overlay {
         });
     }
 
-    /// Pending changes on the site and the latest notices (the records; the alerts pop up as
-    /// toasts, see `Toasts::feed`).
-    fn registros(&self, ui: &mut egui::Ui, d: &OverlayData) {
+    /// Pending changes on the site and the latest notices (the alerts pop up as toasts, see
+    /// `Toasts::feed`). Open, a notice of a move without a quantity has "ajustar": the search
+    /// then looks for its item, whose row has the - and + to set it with.
+    fn registros(&self, ui: &mut egui::Ui, d: &OverlayData, actions: &mut Vec<Action>) {
         let s = self.text_scale;
         if d.pending > 0.0 {
             ui.horizontal(|ui| {
@@ -3323,8 +3479,23 @@ impl Overlay {
                 ui.label(RichText::new(model::pending_text(d.pending)).color(MUTED).size(SMALL * s));
             });
         }
-        for n in d.notices.iter().take(NOTICES_SHOWN) {
-            ui.add(egui::Label::new(RichText::new(model::notice_line(n, self.offset)).color(if n.is_pending() { WARN } else { TEXT }).size(SMALL * s)).wrap());
+        for (i, n) in d.notices.iter().take(NOTICES_SHOWN).enumerate() {
+            let line = egui::Label::new(RichText::new(model::notice_line(n, self.offset)).color(if n.is_pending() { WARN } else { TEXT }).size(SMALL * s)).wrap();
+            let Some(item) = model::check_search_text(n).filter(|_| self.open && n.is_check()) else {
+                ui.add(line);
+                continue;
+            };
+            ui.push_id(("notice", i), |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let set = egui::Button::new(RichText::new(tr!("set", "ajustar")).size(SMALL * s));
+                        if ui.add(set).on_hover_text(tr!("find the item in the search to set its quantity", "achar o item na busca para ajustar a quantidade")).clicked() {
+                            actions.push(Action::SearchFor(item));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(line));
+                    });
+                });
+            });
         }
     }
 
@@ -3404,7 +3575,7 @@ impl Overlay {
                     };
                     let r = disabled_why(r, why);
                     if activated(ui, &r) {
-                        actions.push(Action::Change(Local::Choose { id, item_id: o.item_id.clone() }));
+                        actions.push(Action::Confirm(Local::Choose { id, item_id: o.item_id.clone() }, tr!("Reward chosen", "Recompensa escolhida"), o.name.clone()));
                     }
                 });
             }
@@ -3558,7 +3729,13 @@ impl Overlay {
             if n > 0 {
                 ui.add_space(6.0 * s);
             }
-            ui.horizontal(|ui| card_title(ui, group.title(), None, s));
+            ui.horizontal(|ui| {
+                card_title(ui, group.title(), None, s);
+                // The inventory has a page of its own on the site.
+                if group == Group::Inventario && self.site_ok && site_button(ui, 12.0 * s).on_hover_text(open_on_site_hint()).clicked() {
+                    actions.push(Action::OpenSite(SitePage::Inventory));
+                }
+            });
             match group {
                 Group::Inventario => self.found_items(ui, &found, actions),
                 Group::Missoes => self.found_missions(ui, &found, actions),
@@ -3637,13 +3814,15 @@ impl Overlay {
                     };
                     let r = disabled_why(r, (!on).then_some(why));
                     if activated(ui, &r) {
-                        actions.push(Action::Change(if i.pinned {
-                            Local::UnpinItem { item_id: i.item_id.clone() }
+                        actions.push(if i.pinned {
+                            Action::Change(Local::UnpinItem { item_id: i.item_id.clone() })
                         } else {
-                            Local::PinItem { item_id: i.item_id.clone(), name: i.name.clone(), have: i.qty.unwrap_or(0.0) }
-                        }));
+                            let (name, card) = (&i.name, Widget::Fixados.title());
+                            let said = trf!("{name} · in {card}", "{name} · em {card}");
+                            Action::Confirm(Local::PinItem { item_id: i.item_id.clone(), name: i.name.clone(), have: i.qty.unwrap_or(0.0) }, pinned_toast(), said)
+                        });
                     }
-                    adjust_buttons(ui, &i.item_id, self.adjust_off(&i.item_id, false), s, actions);
+                    adjust_buttons(ui, &i.item_id, self.adjust_where(None), self.adjust_off(&i.item_id, false), s, actions);
                 }
                 // 0 is shown: an item found but not owned; no number until the inventory answers.
                 if let Some(have) = i.qty {
@@ -3683,11 +3862,13 @@ impl Overlay {
                     let r = ui.push_id("pin", |ui| pin_button(ui, on, m.pinned, s)).inner;
                     let r = disabled_why(r, (!on).then_some(if busy { tr!("saving…", "salvando…") } else { busy_hint() }));
                     if activated(ui, &r) {
-                        actions.push(Action::Change(if m.pinned {
-                            Local::UnpinMission { mission_id: m.mission_id.clone() }
+                        actions.push(if m.pinned {
+                            Action::Change(Local::UnpinMission { mission_id: m.mission_id.clone() })
                         } else {
-                            Local::PinMission { mission_id: m.mission_id.clone(), title: m.title.clone(), giver: m.giver.clone() }
-                        }));
+                            let (title, card) = (&m.title, Widget::Missoes.title());
+                            let said = trf!("{title} · in {card}", "{title} · em {card}");
+                            Action::Confirm(Local::PinMission { mission_id: m.mission_id.clone(), title: m.title.clone(), giver: m.giver.clone() }, pinned_toast(), said)
+                        });
                     }
                 }
                 if let Some(g) = m.giver.as_deref().filter(|g| !g.trim().is_empty()) {
@@ -3792,17 +3973,22 @@ impl Overlay {
                     if let Some(d) = &self.view
                         && !d.channel.is_empty()
                     {
-                        ui.label(RichText::new(&d.channel).color(MUTED).size(SMALL * s));
+                        // Only LIVE counts the inventory and the blueprints: any other says so.
+                        if agent::counts_inventory(&d.channel) {
+                            ui.label(RichText::new(&d.channel).color(MUTED).size(SMALL * s));
+                        } else {
+                            ui.label(RichText::new(&d.channel).color(WARN).size(SMALL * s)).on_hover_text(agent::live_only_note(&d.channel));
+                        }
                     }
                     ui.separator();
                     match self.view.as_ref().and_then(model::current_place) {
                         Some(place) => ui.label(RichText::new(place).color(TEXT).strong()),
-                        None => ui.label(RichText::new(tr!("unknown location", "local desconhecido")).color(MUTED).size(SMALL * s)),
+                        None => ui.label(RichText::new(tr!("unknown location", "local desconhecido")).color(MUTED).size(SMALL * s)).on_hover_text(location_unknown()),
                     };
                     ui.separator();
                     ui.label(RichText::new(tr!("opacity", "opacidade")).color(MUTED).size(SMALL * s));
                     ui.spacing_mut().slider_width = 90.0 * s;
-                    let slider = ui.add(egui::Slider::new(&mut opacity, widgets::MIN_OPACITY..=1.0).show_value(false)).on_hover_text(tr!("Of the pinned cards, with the overlay closed", "Dos cartões fixados, com o overlay fechado"));
+                    let slider = ui.add(egui::Slider::new(&mut opacity, widgets::MIN_OPACITY..=1.0).show_value(false)).on_hover_text(tr!("Of the cards shown in game, with the overlay closed", "Dos cartões mostrados no jogo, com o overlay fechado"));
                     out.preview = slider.hovered() || slider.dragged();
                     out.opacity_done = slider.drag_stopped() || (slider.changed() && !slider.dragged());
                     ui.separator();
@@ -3825,15 +4011,15 @@ impl Overlay {
                     out.menu_toggle = menu.clicked();
                     ui.separator();
                     // Hides, never ends: the process stays and the hotkey or the tray brings it back.
-                    if ui.add(egui::Button::new(RichText::new(tr!("Hide", "Ocultar")).size(SMALL * s))).on_hover_text(hide_hint()).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(tr!("Hide (Alt+Shift+F9)", "Ocultar (Alt+Shift+F9)")).size(SMALL * s))).on_hover_text(hide_hint()).clicked() {
                         out.hide = true;
                     }
-                    if ui.add(egui::Button::new(RichText::new("×").size(16.0 * s)).frame(false)).on_hover_text(tr!("close (Esc)", "fechar (Esc)")).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("×").size(16.0 * s)).frame(false)).on_hover_text(tr!("back to the game (Esc)", "voltar ao jogo (Esc)")).clicked() {
                         out.close = true;
                     }
                 });
                 ui.label(RichText::new(hotkey::help()).color(MUTED).size(11.0 * s));
-                self.status_lines(ui, true, s);
+                out.open_wikelink = self.status_lines(ui, true, s);
             });
         });
         out.rect = Some(shown.response.rect);
@@ -3852,26 +4038,43 @@ impl Overlay {
         out
     }
 
-    /// Connection problems and, with `keys`, the keys another program holds; `s` is the text
-    /// size.
-    fn status_lines(&self, ui: &mut egui::Ui, keys: bool, s: f32) {
+    /// What the connection's state says to the player; `None` while all is well or the first
+    /// answer is on its way.
+    fn conn_line(&self) -> Option<&'static str> {
+        match &self.conn {
+            Conn::Ok | Conn::Loading => None,
+            Conn::SignedOut => Some(sign_in_hint()),
+            Conn::NoRoute => Some(no_overlay_route()),
+            Conn::Unreachable(_) => Some(no_contact()),
+        }
+    }
+
+    /// Connection problems and, with `open` (the bar of the open overlay), "Abrir o Wikelink"
+    /// next to the signed-out line and the keys another program holds; `s` is the text size.
+    /// `true` when that button was clicked.
+    fn status_lines(&self, ui: &mut egui::Ui, open: bool, s: f32) -> bool {
+        let mut open_wikelink = false;
         match &self.conn {
             Conn::Ok | Conn::Loading => {}
             Conn::SignedOut => {
-                ui.label(RichText::new(sign_in_hint()).color(WARN));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(sign_in_hint()).color(WARN));
+                    open_wikelink = open && ui.add(egui::Button::new(RichText::new(tr!("Open Wikelink", "Abrir o Wikelink")).size(SMALL * s))).clicked();
+                });
             }
             Conn::NoRoute => {
-                ui.label(RichText::new(tr!("the server has no overlay yet", "o servidor ainda não tem o overlay")).color(MUTED));
+                ui.label(RichText::new(no_overlay_route()).color(MUTED));
             }
             Conn::Unreachable(e) => {
                 ui.label(RichText::new(no_contact()).color(MUTED).size(SMALL * s)).on_hover_text(e);
             }
         }
-        if keys {
+        if open {
             for f in &self.hotkeys.failed {
                 ui.add(egui::Label::new(RichText::new(f).color(WARN).size(11.0 * s)).wrap());
             }
         }
+        open_wikelink
     }
 
     /// Closed: a problem nothing else on screen would tell about (a failed write has its toast).
@@ -3894,7 +4097,9 @@ impl Overlay {
             .interactable(false)
             .show(ctx, |ui| {
                 ui.set_opacity(self.opacity);
-                card_frame(false).show(ui, |ui| self.status_lines(ui, false, 1.0));
+                card_frame(false).show(ui, |ui| {
+                    self.status_lines(ui, false, 1.0);
+                });
             });
     }
 
@@ -4068,6 +4273,8 @@ impl eframe::App for Overlay {
                 self.hide(ctx);
             } else if bar.close {
                 self.set_open(ctx, false);
+            } else if bar.open_wikelink {
+                self.open_wikelink(ctx, now);
             }
         } else {
             self.closed_status(ctx);
@@ -4077,7 +4284,7 @@ impl eframe::App for Overlay {
         if let Some(wait) = self.toasts.next_repaint(now) {
             ctx.request_repaint_after(wait);
         }
-        self.apply(actions, now);
+        self.apply(ctx, actions, now);
         // A change made just now goes out at once (or once its clicks pause).
         self.pump(ctx, now);
     }
@@ -4123,6 +4330,21 @@ fn card_title(ui: &mut egui::Ui, title: &str, note: Option<&str>, s: f32) {
 
 fn empty(ui: &mut egui::Ui, text: &str, s: f32) {
     ui.label(RichText::new(text).color(MUTED).size(SMALL * s));
+}
+
+/// [`empty`] for a sentence longer than a card is wide: wrapped.
+fn empty_wrapped(ui: &mut egui::Ui, text: &str, s: f32) {
+    ui.add(egui::Label::new(RichText::new(text).color(MUTED).size(SMALL * s)).wrap());
+}
+
+/// Hover text of the arrow that opens a page of the site.
+fn open_on_site_hint() -> &'static str {
+    tr!("Open on the site", "Abrir no site")
+}
+
+/// Title of the toast for a pin that was taken.
+fn pinned_toast() -> &'static str {
+    tr!("Pinned", "Fixado")
 }
 
 /// A card's text at the chosen size: egui's text styles and the row height. The sizes set
@@ -4201,6 +4423,25 @@ fn close_button(ui: &mut egui::Ui, side: f32) -> egui::Response {
     let painter = ui.painter();
     painter.line_segment([c + egui::vec2(-h, -h), c + egui::vec2(h, h)], stroke);
     painter.line_segment([c + egui::vec2(-h, h), c + egui::vec2(h, -h)], stroke);
+    r
+}
+
+/// The arrow that opens a page of the site (`side` px square), drawn with strokes like the ✕
+/// next to it: a line going up and to the right, and its head.
+fn site_button(ui: &mut egui::Ui, side: f32) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = if r.hovered() { ACCENT } else { MUTED };
+    let c = rect.center();
+    let h = side * 0.3;
+    let stroke = egui::Stroke::new((side / 9.0).max(1.2), color);
+    let tip = c + egui::vec2(h, -h);
+    let painter = ui.painter();
+    painter.line_segment([c + egui::vec2(-h, h), tip], stroke);
+    painter.line_segment([tip - egui::vec2(h * 1.3, 0.0), tip], stroke);
+    painter.line_segment([tip + egui::vec2(0.0, h * 1.3), tip], stroke);
     r
 }
 
@@ -4286,7 +4527,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: bool) -> egui::Response {
 
 /// Hover text of what the player has of an item.
 fn how_many_hint() -> &'static str {
-    tr!("how many you have", "quanto você tem")
+    tr!("amount acquired", "quantidade adquirida")
 }
 
 /// Hover text of a row's fold.
@@ -4357,17 +4598,35 @@ fn disabled_why(r: egui::Response, why: Option<&str>) -> egui::Response {
     }
 }
 
+/// Where the `-` / `+` of a row act, for the change they make and for their hover texts.
+enum AdjustWhere<'a> {
+    /// On the item's total: the server puts an addition at the home, whose name this is
+    /// ("Sem local" without one).
+    Total(String),
+    /// At the place the player is at: its id and its name.
+    Here(&'a str, &'a str),
+}
+
 /// `-` and `+` for an item (laid out right to left, each keyed within the row): one unit a
-/// click, ten with Shift held as the button goes down (see [`press_step`]). `off`: both
-/// disabled, and why.
-fn adjust_buttons(ui: &mut egui::Ui, item_id: &str, off: Option<&str>, s: f32, actions: &mut Vec<Action>) {
-    let mut adjust = |delta: i64| actions.push(Action::Change(Local::Adjust { item_id: item_id.to_string(), delta }));
-    let plus = ui.push_id("plus", |ui| small_button(ui, off.is_none(), "+", s)).inner.on_hover_text(tr!("+1 in the inventory (Shift: +10)", "+1 no inventário (Shift: +10)"));
+/// click, ten with Shift held as the button goes down (see [`press_step`]); their hover texts
+/// say where they act (`at`). `off`: both disabled, and why.
+fn adjust_buttons(ui: &mut egui::Ui, item_id: &str, at: AdjustWhere<'_>, off: Option<&str>, s: f32, actions: &mut Vec<Action>) {
+    let mut adjust = |delta: i64| {
+        actions.push(Action::Change(match &at {
+            AdjustWhere::Total(_) => Local::Adjust { item_id: item_id.to_string(), delta },
+            AdjustWhere::Here(location, _) => Local::AdjustAt { item_id: item_id.to_string(), location: location.to_string(), delta },
+        }))
+    };
+    let (plus_hint, minus_hint) = match &at {
+        AdjustWhere::Total(home) => (trf!("+1 at {home} (Shift: +10)", "+1 em {home} (Shift: +10)"), tr!("-1 (Shift: -10)", "-1 (Shift: -10)").to_string()),
+        AdjustWhere::Here(_, place) => (trf!("+1 here, at {place} (Shift: +10)", "+1 aqui, em {place} (Shift: +10)"), trf!("-1 here, at {place} (Shift: -10)", "-1 aqui, em {place} (Shift: -10)")),
+    };
+    let plus = ui.push_id("plus", |ui| small_button(ui, off.is_none(), "+", s)).inner.on_hover_text(plus_hint);
     let plus = disabled_why(plus, off);
     if let Some(step) = press_step(ui, &plus) {
         adjust(step);
     }
-    let minus = ui.push_id("minus", |ui| small_button(ui, off.is_none(), "-", s)).inner.on_hover_text(tr!("-1 in the inventory (Shift: -10)", "-1 no inventário (Shift: -10)"));
+    let minus = ui.push_id("minus", |ui| small_button(ui, off.is_none(), "-", s)).inner.on_hover_text(minus_hint);
     let minus = disabled_why(minus, off);
     if let Some(step) = press_step(ui, &minus) {
         adjust(-step);
@@ -4460,6 +4719,8 @@ mod tests {
         };
         let r = w(Local::Adjust { item_id: odd.into(), delta: 12 });
         assert_eq!((r.verb, r.path, r.body, r.unpin), (Verb::Patch, format!("/api/inventory/{enc}"), Some(serde_json::json!({ "delta": 12 })), false), "one PATCH with the sum");
+        let r = w(Local::AdjustAt { item_id: odd.into(), location: "Stanton2 Orison&x=1".into(), delta: -3 });
+        assert_eq!((r.verb, r.path, r.body, r.unpin), (Verb::Patch, format!("/api/inventory/{enc}?location=Stanton2%20Orison%26x%3D1"), Some(serde_json::json!({ "delta": -3 })), false), "the place in the query, encoded; no quality");
         let r = w(Local::PinItem { item_id: odd.into(), name: "x".into(), have: 1.0 });
         assert_eq!((r.verb, r.path, r.body), (Verb::Put, format!("/api/channels/LI%20VE/item-pins/{enc}"), Some(serde_json::json!({}))));
         let r = w(Local::UnpinItem { item_id: odd.into() });
@@ -4496,7 +4757,7 @@ mod tests {
         assert!(matches!(detail_answer(200, body, false, Some(" ".into()), None), DetailAnswer::Data(_, None)), "a blank ETag is none");
         assert_eq!(detail_answer(304, b"", true, None, None), DetailAnswer::NotModified);
         assert_eq!(detail_answer(304, b"", false, None, None), DetailAnswer::Failed(unexpected_304().into(), None), "a 304 without an ETag sent keeps nothing");
-        assert!(matches!(detail_answer(401, b"", true, None, None), DetailAnswer::Failed(e, None) if e.contains("Entre")));
+        assert!(matches!(detail_answer(401, b"", true, None, None), DetailAnswer::Failed(e, None) if e.contains("Entrar")));
         assert!(matches!(detail_answer(404, r#"{"error":"blueprint desconhecida"}"#.as_bytes(), false, None, None), DetailAnswer::Failed(e, None) if e == "blueprint desconhecida"), "the server's sentence");
         assert!(matches!(detail_answer(404, b"", false, None, None), DetailAnswer::Failed(e, None) if e.contains("ainda não")), "a server without the route");
         assert!(matches!(detail_answer(400, r#"{"error":"nome inválido"}"#.as_bytes(), false, None, None), DetailAnswer::Failed(e, None) if e == "nome inválido"));
@@ -4522,7 +4783,7 @@ mod tests {
         }
         assert_eq!(mission_answer(304, b"", true, None, None), MissionAnswer::NotModified);
         assert_eq!(mission_answer(304, b"", false, None, None), MissionAnswer::Failed(unexpected_304().into(), None), "a 304 without an ETag sent keeps nothing");
-        assert!(matches!(mission_answer(401, b"", true, None, None), MissionAnswer::Failed(e, None) if e.contains("Entre")));
+        assert!(matches!(mission_answer(401, b"", true, None, None), MissionAnswer::Failed(e, None) if e.contains("Entrar")));
         assert!(matches!(mission_answer(404, b"", false, None, None), MissionAnswer::Failed(e, None) if e == "O site ainda não tem as blueprints por missão."), "a server without the route");
         assert!(matches!(mission_answer(404, r#"{"error":"missão desconhecida"}"#.as_bytes(), false, None, None), MissionAnswer::Failed(e, None) if e == "missão desconhecida"), "the server's sentence");
         assert!(matches!(mission_answer(400, r#"{"error":"contrato inválido"}"#.as_bytes(), false, None, None), MissionAnswer::Failed(e, None) if e == "contrato inválido"));
@@ -4624,7 +4885,7 @@ mod tests {
     fn the_inventory_answer_is_read_like_the_others() {
         let (owned, limit) = inventory_answer(200, br#"[{"itemId":"a","qty":2,"places":[{"location":"X","qty":2,"quality":0}],"new":1}]"#, None);
         assert_eq!((owned.map(|o| o["a"].qty), limit), (Ok(2.0), None));
-        assert!(matches!(inventory_answer(401, b"", None), (Err(e), None) if e.contains("Entre")));
+        assert!(matches!(inventory_answer(401, b"", None), (Err(e), None) if e.contains("Entrar")));
         let wait = Some(Duration::from_secs(3));
         assert!(matches!(inventory_answer(429, b"", wait), (Err(_), Some(Limit(w))) if w == wait), "a 429 holds the inventory back");
         assert!(matches!(inventory_answer(500, br#"{"error":"falhou"}"#, None), (Err(e), None) if e == "falhou"));

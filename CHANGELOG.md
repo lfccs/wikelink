@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.5
+
+- **Open on the site from every overlay card.** An arrow in each card's header opens the matching page of the site (List, Inventory, Blueprints, Activity) in the browser.
+- **Messages that say what to do next.** A paused, signed-out or unreachable Wikelink now says why and how to fix it, with a button where one helps (**Open Data → Wikelink**, **Open Wikelink**). Empty cards say how to fill them.
+- **A lost session shows at once.** When the device is revoked while Wikelink runs, the window shows **Sign in** within seconds instead of a stale "running".
+- **Only LIVE counts, and it says so.** On another channel the window and the overlay's top bar say that inventory and blueprints are not counted there.
+- **Moves, pins and reward choices are confirmed.** One short toast per accepted action; a refusal still shows "Not saved".
+- **+ and − say where they act.** On the **Here** card they change the quantity at the current location; elsewhere the hover names the location.
+- **Same words as the site.** **Pinned items**, **Activity**, **missing N**, **acquired N of M**, **one of the options**, **no source**, **craft time**, **unpin** read the same in the overlay and on the site.
+- **Items you already have stay on the pinned contracts' card.** The **Missing** card is now **Pinned contracts** and lists what the pinned contracts ask for, as the contract's page on the site does: while something is missing, only the missing items show and the ones in hand fold under one line (`✓ 3 items in hand`, **show** / **hide**); once nothing is missing, every item shows (`acquired 40`) with the places it is kept. The **Here** card lists the ones stored where you are, with how much the contracts ask for, so you can gather them for the delivery. Needs the updated site.
+- **A notice without a quantity leads to the fix.** Each such line in **Activity** has a **set** button that puts the item in the search.
+
 ## 0.2.4
 
 - **What you store at a station counts by itself.** The game logs every completed inventory move with the item and how many. Wikelink now sends them, and the site adds to your quantity at a station when an item enters that station's inventory and takes from it when one leaves (drag, shift-click, splitting a stack first, storing what is in your hand). Only station and location inventories count: backpack, armour, ship storage and loot boxes are not places. It works on LIVE, with the site's automatic mode on, and each move counts once, also the ones of the current game session that Wikelink sends again when it starts.

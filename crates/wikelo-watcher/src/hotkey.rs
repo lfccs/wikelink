@@ -282,7 +282,7 @@ mod win {
                 // SAFETY: no arguments; read right after the failed call on the same thread.
                 let err = unsafe { GetLastError() };
                 failed.push(if err == ALREADY_TAKEN {
-                    trf!("{label} is already in use by another program", "{label} já está em uso por outro programa")
+                    trf!("{label} is in use by another program; close it and restart Wikelink", "{label} está em uso por outro programa; feche-o e reinicie o Wikelink")
                 } else {
                     trf!("{label} unavailable (error {err})", "{label} indisponível (erro {err})")
                 });

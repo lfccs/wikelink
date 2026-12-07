@@ -631,13 +631,26 @@ pub fn parse_inventory(body: &[u8]) -> Result<HashMap<String, Owned>, String> {
 
 /// The inventory answer with one change applied for good (a read settled it, and the answer
 /// is older than its write): a - / + on the total only (where it went is the next answer's),
-/// never below zero, an item the answer did not have yet starting from 0; a move on the
-/// stacks it went between.
+/// never below zero, an item the answer did not have yet starting from 0; a - / + at a place
+/// on that place's stack of quality 0 (the one the server changes) and on the total by as
+/// much; a move on the stacks it went between.
 pub fn bake_owned(owned: &mut HashMap<String, Owned>, change: &Local) {
     match change {
         Local::Adjust { item_id, delta } => {
             let o = owned.entry(item_id.clone()).or_default();
             o.qty = add_qty(o.qty, *delta);
+        }
+        Local::AdjustAt { item_id, location, delta } => {
+            let o = owned.entry(item_id.clone()).or_default();
+            let held = o.stacks.iter().find(|s| s.location == *location && s.quality == 0).map_or(0.0, |s| s.qty);
+            let applied = (*delta as f64).max(-held);
+            match o.stacks.iter_mut().find(|s| s.location == *location && s.quality == 0) {
+                Some(s) => s.qty += applied,
+                None if applied > 0.0 => o.stacks.push(Stack { location: location.clone(), quality: 0, qty: applied }),
+                None => {}
+            }
+            o.stacks.retain(|s| s.qty > 0.0);
+            o.qty = (o.qty + applied).max(0.0);
         }
         Local::Move { item_id, from, to, parts } => {
             if let Some(o) = owned.get_mut(item_id) {
@@ -671,6 +684,30 @@ pub fn move_places(places: &mut Vec<Place>, from: &str, to: &str, qty: f64) {
         Some(p) => p.qty += moved,
         None => places.push(Place { location: to.to_string(), qty: moved }),
     }
+}
+
+/// `delta` added to place `location` of a row's places (the overlay's data, or an item row of
+/// the search): never more taken than the place holds, the place gone once empty, added at
+/// the end when it was not there. Returns what was added (negative: taken), which is what the
+/// row's total changes by.
+pub fn adjust_places(places: &mut Vec<Place>, location: &str, delta: i64) -> f64 {
+    let held: f64 = places.iter().filter(|p| p.location == location).map(|p| p.qty.max(0.0)).sum();
+    let applied = (delta as f64).max(-held);
+    if applied > 0.0 {
+        match places.iter_mut().find(|p| p.location == location) {
+            Some(p) => p.qty += applied,
+            None => places.push(Place { location: location.to_string(), qty: applied }),
+        }
+    } else if applied < 0.0 {
+        let mut left = -applied;
+        for p in places.iter_mut().filter(|p| p.location == location) {
+            let take = left.min(p.qty.max(0.0));
+            p.qty -= take;
+            left -= take;
+        }
+        places.retain(|p| p.location != location || p.qty > 0.0);
+    }
+    applied
 }
 
 /// A move applied to an item's stacks, part by part (`(quality, qty)`, see [`split_move`]):
@@ -774,7 +811,8 @@ pub struct ItemRow {
 }
 
 /// The item rows of [`Found`] as drawn: the quantity and the places from the inventory answer
-/// (`held`), `adjusts` (the changes that answer does not include) added to the quantities;
+/// (`held`), `adjusts` (the changes that answer does not include) added to the quantities (one
+/// at a place to that place too);
 /// pinned when the overlay's data (with the changes on their way) has the pin, `pins` (every
 /// change on its way) applied on top.
 pub fn item_rows<'a, 'b>(
@@ -808,6 +846,13 @@ pub fn item_rows<'a, 'b>(
                 for r in rows.iter_mut().filter(|r| r.item_id == *item_id) {
                     if let Some(q) = &mut r.qty {
                         *q = add_qty(*q, *delta);
+                    }
+                }
+            }
+            Local::AdjustAt { item_id, location, delta } => {
+                for r in rows.iter_mut().filter(|r| r.item_id == *item_id) {
+                    if let Some(q) = &mut r.qty {
+                        *q = (*q + adjust_places(&mut r.places, location, *delta)).max(0.0);
                     }
                 }
             }
@@ -947,13 +992,15 @@ pub fn contract_usable(id: &str) -> bool {
 /// Most a move part may carry.
 pub const MAX_MOVE: i64 = 1_000_000_000;
 
-/// Every id of `change` may be used in a request (see [`id_usable`]); a move also goes
+/// Every id of `change` may be used in a request (see [`id_usable`]); a - / + at a place names
+/// a place the same way (never no place); a move also goes
 /// between two different places (`""`: no place) whose ids are never cut, in parts of a
 /// positive quantity and a quality at least 0.
 pub fn change_usable(change: &Local) -> bool {
     match change {
         Local::Adjust { item_id, .. } | Local::PinItem { item_id, .. } | Local::UnpinItem { item_id } | Local::Choose { item_id, .. } => id_usable(item_id),
         Local::PinMission { mission_id, .. } | Local::UnpinMission { mission_id } => id_usable(mission_id),
+        Local::AdjustAt { item_id, location, .. } => id_usable(item_id) && id_usable(location),
         Local::Move { item_id, from, to, parts } => {
             let place_ok = |p: &str| p.chars().count() <= MAX_ID_CHARS;
             id_usable(item_id)
@@ -1149,9 +1196,9 @@ pub fn tracked_qty(t: &TrackedItem) -> (String, bool) {
     }
 }
 
-/// `120 MG Scrip -> 2`: how much of the tracked item what is held of a source makes.
+/// `120 MG Scrip → 2`: how much of the tracked item what is held of a source makes.
 pub fn source_line(s: &Source) -> String {
-    format!("{} {} -> {}", qty(s.have), s.name, qty(s.makes))
+    format!("{} {} → {}", qty(s.have), s.name, qty(s.makes))
 }
 
 /// `50 MG Scrip = 1 Wikelo Favor`: the exchange rate (hover text in interactive mode).
@@ -1159,9 +1206,10 @@ pub fn rate_line(s: &Source, tracked_name: &str) -> String {
     format!("{} {} = {} {tracked_name}", qty(s.give), s.name, qty(s.receive))
 }
 
-/// `faltam 28` and the contracts that ask for the item, one per line (hover text).
+/// `adquirido 12 de 40` and the contracts that ask for the item, one per line (hover text).
 pub fn missing_hover(m: &MissingItem) -> String {
-    let mut s = missing_text(m.missing);
+    let (h, need) = (qty(m.have), qty(m.need));
+    let mut s = trf!("acquired {h} of {need}", "adquirido {h} de {need}");
     for c in &m.contracts {
         s.push('\n');
         s.push_str(c);
@@ -1169,10 +1217,39 @@ pub fn missing_hover(m: &MissingItem) -> String {
     s
 }
 
-/// `faltam 28` (`28 missing`).
-fn missing_text(n: f64) -> String {
+/// `falta 28` (`missing 28`), as the site's list says it.
+pub fn missing_text(n: f64) -> String {
     let n = qty(n);
-    trf!("{n} missing", "faltam {n}")
+    trf!("missing {n}", "falta {n}")
+}
+
+/// A row of "Contratos fixados": `falta 28` while something is missing, `adquirido 40` once
+/// the player has all the contracts ask for.
+pub fn contract_item_text(m: &MissingItem) -> String {
+    if m.missing > 0.0 {
+        return missing_text(m.missing);
+    }
+    let n = qty(m.need);
+    trf!("acquired {n}", "adquirido {n}")
+}
+
+/// The rows of "Contratos fixados", by the rule of the contract's page on the site: the items
+/// still missing, then the ones in hand. While there are some of each, the ones in hand are
+/// folded away unless `show_done`, and the second value is how many they are (the fold line is
+/// drawn); with nothing missing, or nothing in hand, every row shows and there is no fold line.
+pub fn contract_rows(missing: &[MissingItem], show_done: bool) -> (Vec<&MissingItem>, Option<usize>) {
+    let (mut open, done): (Vec<&MissingItem>, Vec<&MissingItem>) = missing.iter().partition(|m| m.missing > 0.0);
+    let foldable = !open.is_empty() && !done.is_empty();
+    let folded = foldable.then_some(done.len());
+    if !foldable || show_done {
+        open.extend(done);
+    }
+    (open, folded)
+}
+
+/// `3 itens em mãos` (`3 items in hand`), as the site's fold line says it.
+pub fn in_hand_text(n: usize) -> String {
+    if n == 1 { tr!("1 item in hand", "1 item em mãos").into() } else { trf!("{n} items in hand", "{n} itens em mãos") }
 }
 
 /// One line of a row's places, unfolded: the place's name, then its quantity, and whether
@@ -1261,7 +1338,8 @@ impl Kept {
 
 /// The places [`Kept`] for the overlay's data (`d`: where the player is, the home, the places
 /// of the pinned and missing items), the inventory answer (`held`: every stack) and the
-/// changes on their way (`changes`: where a move goes). No place (`""`) is never one.
+/// changes on their way (`changes`: where a move or a - / + at a place goes). No place (`""`)
+/// is never one.
 pub fn kept_places<'a>(d: Option<&OverlayData>, held: Option<&HashMap<String, Owned>>, changes: impl IntoIterator<Item = &'a Local>) -> Kept {
     let some = |id: Option<&String>| id.filter(|id| !id.trim().is_empty()).cloned();
     let mut in_use: HashSet<String> = HashSet::new();
@@ -1279,8 +1357,10 @@ pub fn kept_places<'a>(d: Option<&OverlayData>, held: Option<&HashMap<String, Ow
         add(&s.location);
     }
     for change in changes {
-        if let Local::Move { to, .. } = change {
-            add(to);
+        match change {
+            Local::Move { to, .. } => add(to),
+            Local::AdjustAt { location, .. } => add(location),
+            _ => {}
         }
     }
     Kept { here: some(d.and_then(|d| d.at_location.as_ref())), home: some(d.and_then(|d| d.home.as_ref())), in_use }
@@ -1461,10 +1541,21 @@ pub fn hhmm(rfc3339: &str, offset: time::UtcOffset) -> String {
     }
 }
 
+/// What the search is given to find the item of a `check` notice: the first name of the
+/// notice without its trailing ` (place)`; `None` when nothing is left.
+pub fn check_search_text(n: &Notice) -> Option<String> {
+    let name = n.changes.first()?.name.trim_end();
+    let item = match name.rfind(" (") {
+        Some(i) if name.ends_with(')') => name[..i].trim(),
+        _ => name.trim(),
+    };
+    (!item.is_empty()).then(|| item.to_string())
+}
+
 /// `22:10  +2 Wikelo Favor, -1 MG Scrip`, with `· pendente` for one waiting on the site.
 pub fn notice_line(n: &Notice, offset: time::UtcOffset) -> String {
     if n.is_check() {
-        return format!("{}  {}{}", hhmm(&n.at, offset), check_names(n), tr!(": moved without a quantity, set it by hand", ": movido sem quantidade, ajuste manualmente"));
+        return format!("{}  {}{}", hhmm(&n.at, offset), check_names(n), tr!(": moved without a quantity", ": movido sem quantidade"));
     }
     let mut s = format!("{}  {}", hhmm(&n.at, offset), changes_line(n));
     if n.is_pending() {
@@ -1473,12 +1564,12 @@ pub fn notice_line(n: &Notice, offset: time::UtcOffset) -> String {
     s
 }
 
-/// `1 pendente no site` / `3 pendentes no site`.
+/// `1 pendência no site` / `3 pendências no site`.
 pub fn pending_text(n: f64) -> String {
     if n.round() as i64 == 1 {
-        tr!("1 pending on the site", "1 pendente no site").into()
+        tr!("1 pending change on the site", "1 pendência no site").into()
     } else {
-        trf!("{} pending on the site", "{} pendentes no site", qty(n))
+        trf!("{} pending changes on the site", "{} pendências no site", qty(n))
     }
 }
 
@@ -1511,7 +1602,7 @@ pub struct HereRow {
 }
 
 /// The "Aqui" card, built from the answer alone: the pinned items, then the items the pinned
-/// contracts still lack, each only when some of it is stored at the current location. An
+/// contracts ask for (in hand or not: the ones in hand are what to pick up here), each only when some of it is stored at the current location. An
 /// item in both lists is one row. Empty when the location is unknown.
 pub fn here_rows(d: &OverlayData) -> Vec<HereRow> {
     let Some(at) = d.at_location.as_deref().filter(|id| !id.trim().is_empty()) else { return Vec::new() };
@@ -1550,14 +1641,21 @@ pub fn here_rows(d: &OverlayData) -> Vec<HereRow> {
     rows
 }
 
-/// `fixado: 3 / 10 · faltam 28`: why a row of "Aqui" is there.
+/// `fixado: 3 / 10 · falta 28`: why a row of "Aqui" is there.
 pub fn here_detail(r: &HereRow) -> String {
     let mut parts = Vec::new();
     if let Some(q) = &r.tracked {
         parts.push(trf!("pinned: {q}", "fixado: {q}"));
     }
     if let Some(m) = r.missing {
-        parts.push(if m > 0.0 { missing_text(m) } else { tr!("pinned contracts", "contratos fixados").into() });
+        parts.push(match r.goal {
+            _ if m > 0.0 => missing_text(m),
+            Some((_, need)) => {
+                let need = qty(need);
+                trf!("pinned contracts ask for {need}", "contratos fixados pedem {need}")
+            }
+            None => tr!("pinned contracts", "contratos fixados").into(),
+        });
     }
     parts.join(" · ")
 }
@@ -1831,7 +1929,7 @@ pub fn where_label() -> &'static str {
 
 /// The label of a blueprint nothing in the game gives.
 pub fn not_available_label() -> &'static str {
-    tr!("not available", "não disponível")
+    tr!("no source", "sem origem")
 }
 
 // ----- the blueprints card: one blueprint's detail ------------------------------------------
@@ -2600,7 +2698,12 @@ pub fn craft_ready(d: &BlueprintDetail, st: &CraftState) -> bool {
 /// A change the player made in the overlay, drawn at once while its request is on its way.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Local {
+    /// A - / + on the item's total: the server puts an addition at the home (else at no
+    /// place) and takes a loss from where it sees fit.
     Adjust { item_id: String, delta: i64 },
+    /// A - / + at one place (`PATCH /api/inventory/{item}?location=…`): the server adds to,
+    /// or takes from, the stack of that place whose quality is not informed, never below zero.
+    AdjustAt { item_id: String, location: String, delta: i64 },
     /// Pinned from a search result: its name and what the player has, for the row drawn
     /// until the next read brings the real one.
     PinItem { item_id: String, name: String, have: f64 },
@@ -2691,6 +2794,36 @@ fn apply_local(d: &mut OverlayData, change: &Local) {
             }
             for r in d.missions.iter_mut().flat_map(|m| m.rewards.iter_mut()).filter(|r| r.item_id == *item_id) {
                 r.have = add_qty(r.have, *delta);
+            }
+        }
+        // The place and the totals change by the same amount: all of an addition, of a loss
+        // no more than the place holds (per the first row of the item that lists its places).
+        Local::AdjustAt { item_id, location, delta } => {
+            let listed = d.tracked.iter().filter(|t| t.item_id == *item_id).map(|t| &t.places).chain(d.missing.iter().filter(|m| m.item_id == *item_id).map(|m| &m.places)).next();
+            let applied = match listed {
+                Some(places) => adjust_places(&mut places.clone(), location, *delta),
+                None => *delta as f64,
+            };
+            let add = |have: f64| (have + applied).max(0.0);
+            for t in &mut d.tracked {
+                if t.item_id == *item_id {
+                    t.have = add(t.have);
+                    adjust_places(&mut t.places, location, *delta);
+                }
+                for s in t.sources.iter_mut().filter(|s| s.item_id == *item_id) {
+                    s.have = add(s.have);
+                    if s.give > 0.0 {
+                        s.makes = (s.have / s.give).floor() * s.receive;
+                    }
+                }
+            }
+            for m in d.missing.iter_mut().filter(|m| m.item_id == *item_id) {
+                m.have = add(m.have);
+                m.missing = (m.need - m.have).max(0.0);
+                adjust_places(&mut m.places, location, *delta);
+            }
+            for r in d.missions.iter_mut().flat_map(|m| m.rewards.iter_mut()).filter(|r| r.item_id == *item_id) {
+                r.have = add(r.have);
             }
         }
         Local::PinItem { item_id, name, have } => {
@@ -2807,8 +2940,8 @@ mod tests {
     #[test]
     fn source_line_reads_have_name_makes() {
         let s = Source { item_id: "scrip".into(), name: "MG Scrip".into(), have: 120.0, give: 50.0, receive: 1.0, makes: 2.0 };
-        assert_eq!(source_line(&s), "120 MG Scrip -> 2");
-        assert_eq!(source_line(&Source { have: 2.5, makes: 0.0, name: "X".into(), ..Default::default() }), "2.5 X -> 0");
+        assert_eq!(source_line(&s), "120 MG Scrip → 2");
+        assert_eq!(source_line(&Source { have: 2.5, makes: 0.0, name: "X".into(), ..Default::default() }), "2.5 X → 0");
     }
 
     #[test]
@@ -2841,7 +2974,14 @@ mod tests {
         // A move without its quantity: no number, and what to do about it.
         let check = Notice { status: "pending".into(), kind: "check".into(), changes: vec![Change { name: "Wikelo Favor (Orison)".into(), delta: 0.0 }], ..n.clone() };
         assert!(check.is_check() && !n.is_check());
-        assert_eq!(notice_line(&check, utc), "22:10  Wikelo Favor (Orison): movido sem quantidade, ajuste manualmente");
+        assert_eq!(notice_line(&check, utc), "22:10  Wikelo Favor (Orison): movido sem quantidade");
+        // The fix starts from the item's name, without the place the notice adds to it.
+        assert_eq!(check_search_text(&check).as_deref(), Some("Wikelo Favor"));
+        let plain = Notice { changes: vec![Change { name: " Carinite (Pure) ".into(), delta: 0.0 }, Change { name: "Other".into(), delta: 0.0 }], ..check.clone() };
+        assert_eq!(check_search_text(&plain).as_deref(), Some("Carinite"), "the first name; only a trailing parenthesis goes");
+        assert_eq!(check_search_text(&Notice { changes: vec![Change { name: "A (b) c".into(), delta: 0.0 }], ..check.clone() }).as_deref(), Some("A (b) c"));
+        assert_eq!(check_search_text(&Notice { changes: vec![], ..check.clone() }), None);
+        assert_eq!(check_search_text(&Notice { changes: vec![Change { name: " (Orison)".into(), delta: 0.0 }], ..check.clone() }), None, "nothing left to search for");
         let brt = time::UtcOffset::from_hms(-3, 0, 0).unwrap();
         assert_eq!(hhmm("2026-11-15T22:10:00Z", brt), "19:10");
         assert_eq!(hhmm("ontem", utc), "ontem");
@@ -2859,16 +2999,17 @@ mod tests {
         assert_eq!(tracked_qty(&t), ("3 / 10".to_string(), false));
         assert_eq!(tracked_qty(&TrackedItem { have: 10.0, ..t.clone() }), ("10 / 10".to_string(), true));
         assert_eq!(tracked_qty(&TrackedItem { target: None, ..t }), ("3".to_string(), false));
-        assert_eq!(pending_text(1.0), "1 pendente no site");
-        assert_eq!(pending_text(3.0), "3 pendentes no site");
+        assert_eq!(pending_text(1.0), "1 pendência no site");
+        assert_eq!(pending_text(3.0), "3 pendências no site");
     }
 
     #[test]
     fn rate_and_contracts_hovers() {
         let s = Source { item_id: "scrip".into(), name: "MG Scrip".into(), have: 120.0, give: 50.0, receive: 1.0, makes: 2.0 };
         assert_eq!(rate_line(&s, "Wikelo Favor"), "50 MG Scrip = 1 Wikelo Favor");
-        let m = MissingItem { missing: 28.0, contracts: vec!["A".into(), "B".into()], ..Default::default() };
-        assert_eq!(missing_hover(&m), "faltam 28\nA\nB");
+        let m = MissingItem { have: 12.0, need: 40.0, missing: 28.0, contracts: vec!["A".into(), "B".into()], ..Default::default() };
+        assert_eq!(missing_hover(&m), "adquirido 12 de 40\nA\nB");
+        assert_eq!(missing_text(m.missing), "falta 28");
     }
 
     #[test]
@@ -2901,7 +3042,7 @@ mod tests {
                 HereRow { item_id: "x".into(), name: "Carinite".into(), qty: 10.0, tracked: None, missing: Some(28.0), goal: Some((12.0, 40.0)) },
             ]
         );
-        assert_eq!(rows.iter().map(here_detail).collect::<Vec<_>>(), vec!["fixado: 3 / 10", "faltam 28"]);
+        assert_eq!(rows.iter().map(here_detail).collect::<Vec<_>>(), vec!["fixado: 3 / 10", "falta 28"]);
 
         // Somewhere else: only what is stored there; nowhere known: nothing.
         let away = OverlayData { at_location: Some("RR_CRU_LEO".into()), ..d.clone() };
@@ -2917,8 +3058,29 @@ mod tests {
         let rows = here_rows(&both);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].qty, rows[0].missing), (4.0, Some(28.0)), "places at the same location add up");
-        assert_eq!(here_detail(&rows[0]), "fixado: 3 / 10 · faltam 28");
+        assert_eq!(here_detail(&rows[0]), "fixado: 3 / 10 · falta 28");
         assert_eq!(rows[0].goal, Some((3.0, 10.0)), "the pinned item's target wins");
+        // All the contracts ask for is in hand: the row stays, saying how much they ask for.
+        let mut ready = d.clone();
+        ready.missing[0].have = 40.0;
+        ready.missing[0].missing = 0.0;
+        let rows = here_rows(&ready);
+        assert_eq!((rows[1].qty, rows[1].missing), (10.0, Some(0.0)));
+        assert_eq!(here_detail(&rows[1]), "contratos fixados pedem 40");
+        assert_eq!((contract_item_text(&ready.missing[0]), contract_item_text(&d.missing[0])), ("adquirido 40".to_string(), "falta 28".to_string()));
+        // "Contratos fixados" folds the items in hand while something is missing, as the site does.
+        let mut mixed = d.clone();
+        mixed.missing.push(MissingItem { item_id: "y".into(), name: "Done".into(), need: 5.0, have: 5.0, missing: 0.0, ..Default::default() });
+        let names = |rows: Vec<&MissingItem>| rows.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let (rows, folded) = contract_rows(&mixed.missing, false);
+        assert_eq!((names(rows), folded), (vec!["Carinite".to_string()], Some(1)));
+        let (rows, folded) = contract_rows(&mixed.missing, true);
+        assert_eq!((names(rows), folded), (vec!["Carinite".to_string(), "Done".to_string()], Some(1)));
+        // Nothing missing any more: every row shows, with no fold line; the same with nothing in hand.
+        let (rows, folded) = contract_rows(&ready.missing, false);
+        assert_eq!((rows.len(), folded), (1, None));
+        assert_eq!(contract_rows(&d.missing, false).1, None);
+        assert_eq!((in_hand_text(1), in_hand_text(3)), ("1 item em mãos".to_string(), "3 itens em mãos".to_string()));
         // Pinned without a target: the contracts' need is the goal.
         both.tracked[0].target = None;
         assert_eq!(here_rows(&both)[0].goal, Some((12.0, 40.0)));
@@ -3063,6 +3225,9 @@ mod tests {
         assert!(id_usable("favor") && id_usable(&fits), "counted in characters");
         assert!(!id_usable(&long) && !id_usable("") && !id_usable("  "));
         assert!(change_usable(&Local::Adjust { item_id: "x".into(), delta: 1 }));
+        assert!(change_usable(&Local::AdjustAt { item_id: "x".into(), location: "Stanton2_Orison".into(), delta: -1 }));
+        assert!(!change_usable(&Local::AdjustAt { item_id: "x".into(), location: String::new(), delta: 1 }), "never at no place");
+        assert!(!change_usable(&Local::AdjustAt { item_id: "x".into(), location: long.clone(), delta: 1 }));
         assert!(!change_usable(&Local::UnpinItem { item_id: long.clone() }));
         assert!(!change_usable(&Local::UnpinMission { mission_id: long.clone() }));
         assert!(!change_usable(&Local::Choose { id: 41, item_id: String::new() }));
@@ -3271,7 +3436,7 @@ mod tests {
         assert_eq!(cell("BP_def"), WhereCell::Nothing, "default: neither");
         assert_eq!(cell("BP_none"), WhereCell::NotAvailable);
         assert_eq!(cell("BP_noname"), WhereCell::Button, "the index does not say: the missions will");
-        assert_eq!((where_label(), not_available_label()), ("Onde conseguir", "não disponível"));
+        assert_eq!((where_label(), not_available_label()), ("Onde conseguir", "sem origem"));
     }
 
     const DETAIL: &str = r#"{
@@ -3817,6 +3982,47 @@ mod tests {
         assert_eq!((baked["a"].qty, baked["b"].qty, baked["new"].qty), (9.0, 0.0, 2.0), "never below zero; an item at 0 starts from 0");
         assert_eq!(baked["a"].stacks, owned["a"].stacks, "where it went is the next answer's");
         assert_eq!(held_qty(Some(&baked), "b"), Some(0.0));
+        // At a place: the stack of quality 0 there, and the total by as much.
+        let at = |location: &str, delta: i64| Local::AdjustAt { item_id: "a".into(), location: location.into(), delta };
+        let mut here = owned.clone();
+        bake_owned(&mut here, &at("Stanton2_Orison", 2));
+        assert_eq!((here["a"].qty, here["a"].stacks[0].clone(), here["a"].stacks[1].clone()), (9.0, stack("Stanton2_Orison", 0, 5.0), stack("Stanton2_Orison", 500, 2.0)));
+        bake_owned(&mut here, &at("Stanton2_Orison", -9));
+        assert_eq!((here["a"].qty, here["a"].places()[0].clone()), (4.0, place("Stanton2_Orison", 2.0)), "only what the stack of quality 0 holds is taken");
+        bake_owned(&mut here, &at("Pyro_Ruin", 3));
+        assert_eq!((here["a"].qty, here["a"].stacks.last().cloned()), (7.0, Some(stack("Pyro_Ruin", 0, 3.0))), "a place it was not at yet");
+        bake_owned(&mut here, &Local::AdjustAt { item_id: "new".into(), location: "Pyro_Ruin".into(), delta: -1 });
+        assert_eq!((here["new"].qty, here["new"].stacks.len()), (0.0, 0), "nothing to take");
+    }
+
+    #[test]
+    fn a_change_at_a_place_moves_that_place_and_the_totals_together() {
+        let server = with_everything();
+        let at = server.at_location.clone().unwrap();
+        let favor_here = |d: &OverlayData| here_rows(d).iter().find(|r| r.item_id == "favor").map(|r| r.qty);
+        assert_eq!((server.tracked[0].have, favor_here(&server)), (3.0, Some(3.0)));
+        let up = [Local::AdjustAt { item_id: "favor".into(), location: at.clone(), delta: 2 }];
+        let v = view(&server, &up);
+        assert_eq!((v.tracked[0].have, favor_here(&v)), (5.0, Some(5.0)), "the row of Here follows at once");
+        // A loss never takes more than the place holds, from the place or from the total.
+        let down = [Local::AdjustAt { item_id: "favor".into(), location: at.clone(), delta: -10 }];
+        let v = view(&server, &down);
+        assert_eq!((v.tracked[0].have, favor_here(&v)), (0.0, None));
+        let elsewhere = [Local::AdjustAt { item_id: "favor".into(), location: "Pyro_Ruin".into(), delta: -4 }];
+        assert_eq!(view(&server, &elsewhere).tracked[0].have, 3.0, "nothing there: nothing taken");
+        // A missing item: what is missing follows, and its place.
+        let x = [Local::AdjustAt { item_id: "x".into(), location: at.clone(), delta: 10 }];
+        let v = view(&server, &x);
+        assert_eq!((v.missing[0].have, v.missing[0].missing), (22.0, 18.0));
+        assert_eq!(here_rows(&v).iter().find(|r| r.item_id == "x").map(|r| r.qty), Some(20.0));
+        // The place stays offered in the move picker while the change is on its way.
+        let far = [Local::AdjustAt { item_id: "favor".into(), location: "Pyro_Ruin".into(), delta: 1 }];
+        assert!(kept_places(Some(&server), None, &far).contains("Pyro_Ruin"));
+        // The search's rows: the quantity and the place.
+        let mut places = vec![place("A", 2.0), place("B", 1.0)];
+        assert_eq!((adjust_places(&mut places, "A", -5), places.clone()), (-2.0, vec![place("B", 1.0)]));
+        assert_eq!((adjust_places(&mut places, "C", 4), places.clone()), (4.0, vec![place("B", 1.0), place("C", 4.0)]));
+        assert_eq!((adjust_places(&mut places, "Z", -1), places.len()), (0.0, 2));
     }
 
     fn stack(location: &str, quality: i64, qty: f64) -> Stack {

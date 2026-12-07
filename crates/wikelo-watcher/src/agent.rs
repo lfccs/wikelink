@@ -128,7 +128,7 @@ const RETIRED_FIELDS: [&str; 3] = ["overlay_searches", "overlay_search_tab", "ov
 const RETIRED_CARDS: [&str; 1] = ["busca"];
 
 /// One card of the overlay as saved: its top-left corner as fractions of the monitor,
-/// whether it stays on screen while the overlay is closed ("fixar na tela"), and the size
+/// whether it stays on screen while the overlay is closed ("mostrar no jogo"), and the size
 /// the player dragged it to, as fractions of the monitor (none: the normal size).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct OverlayWidget {
@@ -684,7 +684,7 @@ pub struct DaemonStatus {
     pub channel: String,
     /// Last successful exchange with the server (RFC 3339).
     pub last_ok: Option<String>,
-    /// Paused from the site (Dados → Watcher).
+    /// Paused from the site (Dados → Wikelink).
     pub paused: bool,
     pub last_error: Option<String>,
     /// Last mission event seen in the Game.log (one line).
@@ -1378,6 +1378,61 @@ fn link_page_at(active: &str, code: &str) -> Option<String> {
         return None;
     }
     openable_url(active, Link::Site).map(|origin| format!("{origin}/link"))
+}
+
+/// A page of the site Wikelink can open in the browser: a fixed list, each with its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitePage {
+    /// The contracts (the front page).
+    Home,
+    List,
+    Inventory,
+    Blueprints,
+    /// Data → Activity: the notices and the pending changes.
+    DataActivity,
+    /// Data → Wikelink: this program's session and its pause.
+    DataWatcher,
+}
+
+impl SitePage {
+    #[cfg(test)]
+    pub const ALL: [SitePage; 6] = [SitePage::Home, SitePage::List, SitePage::Inventory, SitePage::Blueprints, SitePage::DataActivity, SitePage::DataWatcher];
+
+    /// Its path on the site.
+    pub fn path(self) -> &'static str {
+        match self {
+            SitePage::Home => "/",
+            SitePage::List => "/list",
+            SitePage::Inventory => "/inventory",
+            SitePage::Blueprints => "/blueprints",
+            SitePage::DataActivity => "/data/activity",
+            SitePage::DataWatcher => "/data/watcher",
+        }
+    }
+}
+
+/// The address of `page` on the site: Wikelink's own server address ([`server_address`], as
+/// [`openable_url`] lets it be opened as a [`Link::Site`]) with the page's fixed path, never
+/// anything from an answer. `None`, and nothing is opened, when that address may not be opened.
+pub fn site_page(page: SitePage) -> Option<String> {
+    site_page_at(server_address(), page)
+}
+
+/// [`site_page`] for the address `active` (tests give it). Pure.
+fn site_page_at(active: &str, page: SitePage) -> Option<String> {
+    openable_url(active, Link::Site).map(|origin| format!("{origin}{}", page.path()))
+}
+
+/// What the window and the overlay say on a channel other than LIVE (see
+/// [`counts_inventory`]).
+pub fn live_only_note(channel: &str) -> String {
+    trf!("On {channel}, inventory and blueprints are not counted; only LIVE counts them.", "No {channel}, inventário e blueprints não contam; só o LIVE conta.")
+}
+
+/// The inventory and the blueprints are counted on this channel: only on LIVE (the test
+/// channels are separate environments).
+pub fn counts_inventory(channel: &str) -> bool {
+    channel.trim().eq_ignore_ascii_case("LIVE")
 }
 
 fn unexpected_answer() -> LinkError {
@@ -2498,6 +2553,9 @@ pub fn run(opts: WatchOptions) -> anyhow::Result<()> {
         let forced = check_file.exists();
         if forced {
             let _ = std::fs::remove_file(&check_file);
+            // The window shows this until the check's summary takes its place.
+            status.data_check = Some(tr!("checking…", "verificando…").into());
+            dirty = true;
         }
         if forced || (share && last_data_check.is_none_or(|t| t.elapsed() > DATA_CHECK_EVERY)) {
             last_data_check = Some(Instant::now());
@@ -2602,7 +2660,7 @@ pub fn run(opts: WatchOptions) -> anyhow::Result<()> {
                     paused = !ack.enabled;
                     status.paused = paused;
                     if paused {
-                        say!("{}", tr!("paused from the site (Data → Watcher); events are ignored until it is turned back on", "pausado pelo site (Dados → Watcher); os eventos são ignorados até reativar"));
+                        say!("{}", tr!("paused from the site (Data → Wikelink); events are ignored until it is turned back on", "pausado pelo site (Dados → Wikelink); os eventos são ignorados até reativar"));
                     } else {
                         say!("{}", tr!("turned back on from the site", "reativado pelo site"));
                     }
@@ -2635,7 +2693,7 @@ pub fn run(opts: WatchOptions) -> anyhow::Result<()> {
             }
             Err(SendError::NoData) => {
                 say!("{}", trf!("the server has no data for channel {channel} yet; trying again in 20 s", "o servidor ainda não tem os dados do canal {channel}; tento de novo em 20 s"));
-                status.last_error = Some(trf!("the server has no data for channel {channel} yet", "o servidor ainda não tem os dados do canal {channel}"));
+                status.last_error = Some(trf!("the site has no game data for {channel} yet; it is sent with the game closed", "o site ainda não tem os dados do jogo do {channel}; vão com o jogo fechado"));
                 backoff = Duration::from_secs(20);
             }
             Err(SendError::Rejected(m) | SendError::Unprocessable(m)) => {
@@ -3983,6 +4041,38 @@ mod tests {
         assert!(!page.contains('?') && !page.contains("ZZZZ"), "{page}");
         let u = parse_web_url(&page).unwrap();
         assert_eq!((u.scheme, u.host.as_str(), u.port, u.path.as_str()), ("https", "wikelist.net", None, "/link"));
+    }
+
+    #[test]
+    fn every_site_page_has_its_fixed_address() {
+        let at = |page| site_page_at(SITE, page);
+        assert_eq!(at(SitePage::Home).as_deref(), Some("https://wikelist.net/"));
+        assert_eq!(at(SitePage::List).as_deref(), Some("https://wikelist.net/list"));
+        assert_eq!(at(SitePage::Inventory).as_deref(), Some("https://wikelist.net/inventory"));
+        assert_eq!(at(SitePage::Blueprints).as_deref(), Some("https://wikelist.net/blueprints"));
+        assert_eq!(at(SitePage::DataActivity).as_deref(), Some("https://wikelist.net/data/activity"));
+        assert_eq!(at(SitePage::DataWatcher).as_deref(), Some("https://wikelist.net/data/watcher"));
+        assert_eq!(site_page_at("http://localhost:8787", SitePage::List).as_deref(), Some("http://localhost:8787/list"), "a developer server on this PC");
+        // Only an address Wikelink may open is a base, whatever the page.
+        for origin in ["http://wikelist.net", "https://wikelist.net/somewhere", "https://user@wikelist.net", "javascript:alert(1)", "file:///C:/x", ""] {
+            for page in SitePage::ALL {
+                assert_eq!(site_page_at(origin, page), None, "{origin:?}");
+            }
+        }
+        // Every page is on the site, at a path without a query or a fragment.
+        for page in SitePage::ALL {
+            let url = at(page).unwrap();
+            assert!(!url.contains('?') && !url.contains('#'), "{url}");
+            let u = parse_web_url(&url).unwrap();
+            assert_eq!((u.scheme, u.host.as_str(), u.port, u.path.as_str()), ("https", "wikelist.net", None, page.path()));
+        }
+    }
+
+    #[test]
+    fn only_live_counts_inventory_and_blueprints() {
+        assert!(counts_inventory("LIVE") && counts_inventory("live") && counts_inventory(" LIVE "));
+        assert!(!counts_inventory("PTU") && !counts_inventory("EPTU") && !counts_inventory("") && !counts_inventory("HOTFIX"));
+        assert_eq!(live_only_note("PTU"), "No PTU, inventário e blueprints não contam; só o LIVE conta.");
     }
 
     #[test]

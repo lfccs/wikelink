@@ -3,7 +3,8 @@
 //! made-up times.
 //!
 //! One request at a time, chosen by [`Engine::next_job_with_mission`]: a change first (the
-//! clicks on one item's `-` / `+` summed into one write once they stop for [`COALESCE`]), then
+//! clicks on one item's `-` / `+` summed into one write once they stop for [`COALESCE`], those
+//! at a place apart from those on the total and from those at another place), then
 //! the read that settles the changes made, the search index, the detail of the blueprint whose
 //! screen was just opened, the blueprints of the mission whose screen was just opened, the
 //! player's inventory (the quantities and
@@ -265,13 +266,29 @@ impl Op {
     fn ready(&self, now: Instant) -> bool {
         self.state == OpState::Queued
             && match self.change {
-                Local::Adjust { .. } => now.saturating_duration_since(self.touched) >= COALESCE,
+                Local::Adjust { .. } | Local::AdjustAt { .. } => now.saturating_duration_since(self.touched) >= COALESCE,
                 _ => true,
             }
     }
 
+    /// A `-` / `+` of `item`, on its total or at a place.
     fn adjusts(&self, item: &str) -> bool {
-        matches!(&self.change, Local::Adjust { item_id, .. } if item_id == item)
+        matches!(&self.change, Local::Adjust { item_id, .. } | Local::AdjustAt { item_id, .. } if item_id == item)
+    }
+
+    /// `click` adds to this change's sum: a `-` / `+` of the same item on the total, or of the
+    /// same item at the same place.
+    fn joins(&self, click: &Local) -> bool {
+        match (&self.change, click) {
+            (Local::Adjust { item_id, .. }, Local::Adjust { item_id: other, .. }) => item_id == other,
+            (Local::AdjustAt { item_id, location, .. }, Local::AdjustAt { item_id: other, location: place, .. }) => item_id == other && location == place,
+            _ => false,
+        }
+    }
+
+    /// A `-` / `+` whose clicks summed to nothing.
+    fn nothing(&self) -> bool {
+        matches!(self.change, Local::Adjust { delta: 0, .. } | Local::AdjustAt { delta: 0, .. })
     }
 }
 
@@ -382,13 +399,14 @@ impl Engine {
         }
     }
 
-    /// A click. A `-` / `+` joins the sum still waiting for its item; anything else is a
-    /// change of its own. `false` when [`MAX_OPS`] changes wait already (nothing happens).
+    /// A click. A `-` / `+` joins the sum still waiting for its item (and its place, for one
+    /// at a place); anything else is a change of its own. `false` when [`MAX_OPS`] changes
+    /// wait already (nothing happens).
     pub fn click(&mut self, change: Local, now: Instant) -> bool {
-        if let Local::Adjust { item_id, delta } = &change
-            && let Some(op) = self.ops.iter_mut().rev().find(|o| o.state == OpState::Queued && o.adjusts(item_id))
+        if let Local::Adjust { delta, .. } | Local::AdjustAt { delta, .. } = &change
+            && let Some(op) = self.ops.iter_mut().rev().find(|o| o.state == OpState::Queued && o.joins(&change))
         {
-            if let Local::Adjust { delta: sum, .. } = &mut op.change {
+            if let Local::Adjust { delta: sum, .. } | Local::AdjustAt { delta: sum, .. } = &mut op.change {
                 *sum = sum.saturating_add(*delta).clamp(-MAX_DELTA, MAX_DELTA);
             }
             op.touched = now;
@@ -459,7 +477,7 @@ impl Engine {
             return None;
         }
         // Clicks that summed to nothing: nothing to send.
-        self.ops.retain(|o| !(o.ready(now) && matches!(o.change, Local::Adjust { delta: 0, .. })));
+        self.ops.retain(|o| !(o.ready(now) && o.nothing()));
         if let Some(i) = self.ops.iter().position(|o| o.ready(now)) {
             if !self.budget.allows(now, true) {
                 return None;
@@ -530,7 +548,7 @@ impl Engine {
         }
         let mut at = None;
         for o in self.ops.iter().filter(|o| o.state == OpState::Queued) {
-            at = earliest(at, if matches!(o.change, Local::Adjust { .. }) { o.touched + COALESCE } else { now });
+            at = earliest(at, if matches!(o.change, Local::Adjust { .. } | Local::AdjustAt { .. }) { o.touched + COALESCE } else { now });
         }
         let queued = self.queued();
         if self.visible && !queued {
@@ -918,6 +936,44 @@ mod tests {
         big.click(adjust("x", MAX_DELTA), t0);
         big.click(adjust("x", MAX_DELTA), t0);
         assert_eq!(big.ops()[0].change, adjust("x", MAX_DELTA));
+    }
+
+    #[test]
+    fn clicks_merge_only_for_the_same_item_and_place() {
+        let at = |item: &str, place: &str, delta: i64| Local::AdjustAt { item_id: item.into(), location: place.into(), delta };
+        let t0 = Instant::now();
+        let mut e = settled_engine(t0);
+        assert!(e.click(at("x", "Orison", 1), t0));
+        assert!(e.click(at("x", "Orison", 10), t0 + ms(100)));
+        assert!(e.click(at("x", "Lorville", 1), t0 + ms(100)), "the same item at another place");
+        assert!(e.click(adjust("x", 1), t0 + ms(100)), "the same item on its total");
+        assert!(e.click(at("y", "Orison", -1), t0 + ms(100)), "another item at the same place");
+        assert!(e.click(at("x", "Lorville", 1), t0 + ms(200)));
+        assert!(e.click(adjust("x", 1), t0 + ms(200)));
+        let changes: Vec<Local> = e.ops().iter().map(|o| o.change.clone()).collect();
+        assert_eq!(changes, vec![at("x", "Orison", 11), at("x", "Lorville", 2), adjust("x", 2), at("y", "Orison", -1)], "one sum per item and place");
+        // Each goes out as one write once its clicks pause, in the order they were started.
+        assert_eq!(e.next_job(t0 + ms(450), no_search), None, "still within the pause of the first");
+        assert_eq!(e.next_job(t0 + ms(500), no_search), Some(Job::Write(1, at("x", "Orison", 11))));
+        // A click while the sum is on its way starts a new one for that place.
+        assert!(e.click(at("x", "Orison", 1), t0 + ms(520)));
+        assert_eq!(e.ops().len(), 5);
+        e.on_write(1, WriteResult::Applied, t0 + ms(550));
+        assert_eq!(e.next_job(t0 + ms(600), no_search), Some(Job::Write(2, at("x", "Lorville", 2))));
+        // A write without an answer marks the item, whatever the place.
+        assert!(matches!(e.on_write(2, WriteResult::Unknown("?".into()), t0 + ms(650)), WriteEffect::Unknown(_)));
+        assert!(e.unconfirmed("x") && !e.unconfirmed("y"));
+        // Clicks at a place that cancel out send nothing.
+        let mut none = settled_engine(t0);
+        none.click(at("z", "Orison", 1), t0);
+        none.click(at("z", "Orison", -1), t0 + ms(100));
+        assert_eq!(none.next_job(t0 + ms(600), no_search), None);
+        assert!(none.ops().is_empty());
+        // A sum never grows past the limit.
+        let mut big = settled_engine(t0);
+        big.click(at("x", "Orison", -MAX_DELTA), t0);
+        big.click(at("x", "Orison", -MAX_DELTA), t0);
+        assert_eq!(big.ops()[0].change, at("x", "Orison", -MAX_DELTA));
     }
 
     #[test]

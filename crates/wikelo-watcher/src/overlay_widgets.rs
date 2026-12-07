@@ -47,7 +47,7 @@ pub enum Widget {
     Fixados,
     Falta,
     Aqui,
-    /// The list of records (notices); saved as `avisos`, its name before the alerts.
+    /// The activity (the list of notices); saved as `avisos`, its name before the alerts.
     Registros,
     Missoes,
     /// Every blueprint of the channel, searchable, with whether the account has it; a row
@@ -78,10 +78,10 @@ impl Widget {
     /// Its name on screen (card header, widgets menu); never saved.
     pub fn title(self) -> &'static str {
         match self {
-            Widget::Fixados => tr!("Pinned", "Fixados"),
-            Widget::Falta => tr!("Missing", "Falta"),
+            Widget::Fixados => tr!("Pinned items", "Itens fixados"),
+            Widget::Falta => tr!("Pinned contracts", "Contratos fixados"),
             Widget::Aqui => tr!("Here", "Aqui"),
-            Widget::Registros => tr!("Records", "Registros"),
+            Widget::Registros => tr!("Activity", "Atividade"),
             Widget::Missoes => tr!("Missions", "Missões"),
             Widget::Blueprints => tr!("Blueprints", "Blueprints"),
         }
@@ -218,8 +218,8 @@ pub fn clamp_layout(layout: &mut Layout, cards: &[[f32; 2]; COUNT], screen: [f32
     moved
 }
 
-/// The first-time layout: "Fixados" and, left of it, "Falta" pinned at the top right;
-/// "Registros", "Aqui" and "Missões" unpinned (seen only while the overlay is open), and
+/// The first-time layout: "Itens fixados" and, left of it, "Contratos fixados" pinned at the top right;
+/// "Atividade", "Aqui" and "Missões" unpinned (seen only while the overlay is open), and
 /// "Blueprints" unpinned under "Missões", from the middle of the screen down (the top row has
 /// no room left for a sixth card).
 pub fn default_place(w: Widget, screen: [f32; 2]) -> CardPlace {
@@ -237,7 +237,7 @@ pub fn default_place(w: Widget, screen: [f32; 2]) -> CardPlace {
 
 /// The layout from watcher.json: each saved card as it was, the others at their default
 /// place. `legacy` is the corner of the old single-window overlay relative to this monitor
-/// (logical px): it places "Fixados" when that card has no saved place yet. Everything is
+/// (logical px): it places "Itens fixados" when that card has no saved place yet. Everything is
 /// clamped into the screen (the monitor may have changed); a saved size only when both of
 /// its numbers are there, within its limits. Saved cards this overlay does not have (the
 /// earlier free "Busca" card, a newer overlay's) are ignored.
@@ -504,7 +504,7 @@ impl Toasts {
             for n in fresh {
                 // A move the game logged without its quantity: the number is the player's to set.
                 if n.is_check() {
-                    self.push(tr!("Moved without a quantity", "Movido sem quantidade"), format!("{}{}", model::check_names(n), tr!(": set it by hand", ": ajuste manualmente")), true, now);
+                    self.push(tr!("Moved without a quantity", "Movido sem quantidade"), format!("{}{}", model::check_names(n), tr!(": open the overlay and set it in Activity", ": abra o overlay e ajuste em Atividade")), true, now);
                     continue;
                 }
                 let changes = model::changes_line(n);
@@ -579,6 +579,11 @@ impl Toasts {
     /// A toast of the overlay's own (not from an answer), in the warning colour.
     pub fn warn(&mut self, title: &str, body: &str, now: Instant) {
         self.push(title, body.to_string(), true, now);
+    }
+
+    /// A toast of the overlay's own that only confirms what the player did.
+    pub fn info(&mut self, title: &str, body: &str, now: Instant) {
+        self.push(title, body.to_string(), false, now);
     }
 
     /// `true` the first time `key` is seen.
@@ -1393,7 +1398,7 @@ mod tests {
     #[test]
     fn widgets_have_stable_names() {
         assert_eq!(Widget::ALL.map(Widget::key), ["fixados", "falta", "aqui", "avisos", "missoes", "blueprints"]);
-        assert_eq!(Widget::ALL.map(Widget::title), ["Fixados", "Falta", "Aqui", "Registros", "Missões", "Blueprints"]);
+        assert_eq!(Widget::ALL.map(Widget::title), ["Itens fixados", "Contratos fixados", "Aqui", "Atividade", "Missões", "Blueprints"]);
         assert_eq!(Widget::Registros.key(), "avisos", "the records keep the saved name of the old card: no layout is lost");
         for (i, w) in Widget::ALL.iter().enumerate() {
             assert_eq!(w.index(), i);
@@ -1775,6 +1780,15 @@ mod tests {
         q.warn("Overlay", "não foi possível abrir sobre o jogo", t0);
         let t = q.live().last().unwrap();
         assert_eq!((q.live().len(), t.title.as_str(), t.body.as_str(), t.warn), (1, "Overlay", "não foi possível abrir sobre o jogo", true), "even before the first answer");
+    }
+
+    #[test]
+    fn the_overlay_can_confirm_what_the_player_did() {
+        let t0 = Instant::now();
+        let mut q = Toasts::default();
+        q.info("Movido", "Carinite: 3 de Orison para Lorville", t0);
+        let t = q.live().last().unwrap();
+        assert_eq!((q.live().len(), t.title.as_str(), t.body.as_str(), t.warn), (1, "Movido", "Carinite: 3 de Orison para Lorville", false), "not in the warning colour");
     }
 
     fn choice(id: i64, title: Option<&str>) -> model::Choice {
@@ -2332,7 +2346,7 @@ mod tests {
     #[test]
     fn the_widgets_menu_lists_every_card_and_the_search() {
         assert_eq!(Part::ALL.map(Part::key), ["fixados", "falta", "aqui", "avisos", "missoes", "blueprints", "pesquisa", "alertas"]);
-        assert_eq!(Part::ALL.map(Part::title), ["Fixados", "Falta", "Aqui", "Registros", "Missões", "Blueprints", "Busca", "Alertas"]);
+        assert_eq!(Part::ALL.map(Part::title), ["Itens fixados", "Contratos fixados", "Aqui", "Atividade", "Missões", "Blueprints", "Busca", "Alertas"]);
         assert!(!Widget::ALL.iter().any(|w| [SEARCH_KEY, ALERTS_KEY, "busca"].contains(&w.key())), "the search and the alerts have names of their own");
         assert!(Shown::default().get(Part::Alerts), "the alerts are on by default");
         for (i, p) in Part::ALL.iter().enumerate() {
